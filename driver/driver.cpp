@@ -22,6 +22,9 @@
 
 namespace {
 std::atomic<long> g_refs{0};
+// The host's sample rate. Kept outside the driver object because hosts may reload us when the
+// output changes without setting the rate again; following the device would change their tempo.
+std::atomic<double> g_rate{48000};
 
 bool rateOk(double r) { return r == 44100 || r == 48000 || r == 88200 || r == 96000; }
 
@@ -73,7 +76,8 @@ public:
                    const Config cfg = loadConfig();
                    gain_ = gainFactor(cfg);
                    // With no device at all we still load, and wait for one to appear.
-                   if (SUCCEEDED(out_.find(cfg.outputId)) && rateOk(out_.mixRate)) rate_ = out_.mixRate;
+                   out_.find(cfg.outputId);
+                   rate_ = g_rate;
                    watchQuit_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
                    if (watchQuit_) watcher_ = std::thread([this] { watchSettings(); });
                    ready_ = true;
@@ -160,6 +164,7 @@ public:
             in_.prepare(unsigned(rate_), unsigned(frames_), out_.period);
             publish();
         }
+        g_rate = r;
         return ASE_OK;
     }
     ASIOError getClockSources(ASIOClockSource* c, ASIOInt32* n) noexcept override {
@@ -587,4 +592,5 @@ STDAPI DllGetClassObject(REFCLSID clsid, REFIID iid, void** out) {
     *out = nullptr;
     return clsid == CLSID_SampleTap ? g_factory.QueryInterface(iid, out) : CLASS_E_CLASSNOTAVAILABLE;
 }
-STDAPI DllCanUnloadNow() { return g_refs == 0 ? S_OK : S_FALSE; }
+// Never unloads early, so g_rate lasts as long as the host does.
+STDAPI DllCanUnloadNow() { return S_FALSE; }

@@ -9,7 +9,7 @@
 //   testhost tree    <seconds> <output name part>  sound process plus a launched discordsim.exe
 //   testhost panel                            opens the settings window
 //   testhost cycle   [rate] [frames]          repeated create/start/stop/dispose
-// Also: --load <ms> busy time per callback, --headroom <frames> override the safety margin.
+// Also: --reload makes live load a new driver at each reset; --load <ms> busy time per callback, --headroom <frames> override the safety margin.
 #include <windows.h>
 #include <audioclient.h>
 #include <audioclientactivationparams.h>
@@ -288,16 +288,44 @@ static int playSource(double hz, int secs, const std::string& out, const std::st
     return 0;
 }
 
+// Loads and initialises a driver, as a host does at startup. 0 on success.
+static int makeDriver(bool registered) {
+    HRESULT hr;
+    if (registered) {
+        hr = CoCreateInstance(CLSID_SampleTap, nullptr, CLSCTX_INPROC_SERVER, CLSID_SampleTap, reinterpret_cast<void**>(&g_drv));
+    } else {
+        wchar_t path[MAX_PATH];
+        GetModuleFileNameW(nullptr, path, MAX_PATH);
+        *(wcsrchr(path, L'\\') + 1) = 0;
+        wcscat_s(path, L"SampleTap.dll");
+        const HMODULE dll = LoadLibraryW(path);
+        if (!dll) return printf("cannot load the DLL: %lu\n", GetLastError()), 1;
+        const auto get = reinterpret_cast<HRESULT(STDAPICALLTYPE*)(REFCLSID, REFIID, void**)>(
+            reinterpret_cast<void*>(GetProcAddress(dll, "DllGetClassObject")));
+        ComPtr<IClassFactory> cf;
+        hr = get ? get(CLSID_SampleTap, IID_PPV_ARGS(&cf)) : E_FAIL;
+        if (SUCCEEDED(hr)) hr = cf->CreateInstance(nullptr, CLSID_SampleTap, reinterpret_cast<void**>(&g_drv));
+    }
+    if (FAILED(hr)) return printf("cannot create the driver: %08lX\n", hr), 1;
+    if (!g_drv->init(GetDesktopWindow())) {
+        char m[124] = "";
+        g_drv->getErrorMessage(m);
+        return printf("init failed: %s\n", m), 1;
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     std::vector<std::string> a;
-    bool registered = false;
+    bool registered = false, reload = false;
     int headroom = 0;
     std::string child, app;
     for (int i = 1; i < argc; ++i) {
         const std::string s = argv[i];
         if (s == "--no-ready") g_ready = false;
         else if (s == "--registered") registered = true;
+        else if (s == "--reload") reload = true;
         else if (s == "--verbose") g_verbose = true;
         else if (s == "--app" && i + 1 < argc) app = argv[++i];
         else if (s == "--child" && i + 1 < argc) child = argv[++i];
@@ -334,28 +362,8 @@ int main(int argc, char** argv) {
     g_clicks = mode == "latency";
 
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);  // as a typical host does
-    HRESULT hr;
-    if (registered) {
-        hr = CoCreateInstance(CLSID_SampleTap, nullptr, CLSCTX_INPROC_SERVER, CLSID_SampleTap, reinterpret_cast<void**>(&g_drv));
-    } else {
-        wchar_t path[MAX_PATH];
-        GetModuleFileNameW(nullptr, path, MAX_PATH);
-        *(wcsrchr(path, L'\\') + 1) = 0;
-        wcscat_s(path, L"SampleTap.dll");
-        const HMODULE dll = LoadLibraryW(path);
-        if (!dll) return printf("cannot load the DLL: %lu\n", GetLastError()), 1;
-        const auto get = reinterpret_cast<HRESULT(STDAPICALLTYPE*)(REFCLSID, REFIID, void**)>(
-            reinterpret_cast<void*>(GetProcAddress(dll, "DllGetClassObject")));
-        ComPtr<IClassFactory> cf;
-        hr = get ? get(CLSID_SampleTap, IID_PPV_ARGS(&cf)) : E_FAIL;
-        if (SUCCEEDED(hr)) hr = cf->CreateInstance(nullptr, CLSID_SampleTap, reinterpret_cast<void**>(&g_drv));
-    }
-    if (FAILED(hr)) return printf("cannot create the driver: %08lX\n", hr), 1;
-    if (!g_drv->init(GetDesktopWindow())) {
-        char m[124] = "";
-        g_drv->getErrorMessage(m);
-        return printf("init failed: %s\n", m), 1;
-    }
+    HRESULT hr = S_OK;
+    if (makeDriver(registered)) return 1;
     if (!app.empty()) {
         std::wstring wide(app.begin(), app.end());
         g_drv->future(kSampleTapTestApp, wide.data());
@@ -405,6 +413,14 @@ int main(int argc, char** argv) {
                 handled = g_resets;
                 g_drv->stop();
                 g_drv->disposeBuffers();
+                if (reload && handled) {
+                    // Like Maschine: a new driver object, and the rate isn't set again.
+                    g_drv->Release();
+                    if (makeDriver(registered)) return 1;
+                }
+                ASIOSampleRate now = 0;
+                g_drv->getSampleRate(&now);
+                if (now != g_rate) printf("FAIL the driver changed the rate from %.0f to %.0f\n", g_rate, now);
                 ASIOInt32 lo = 0, hi = 0, step = 0;
                 g_drv->getBufferSize(&lo, &hi, &g_frames, &step);
                 if (!create() || g_drv->start() != ASE_OK) return printf("restart failed\n"), 1;
