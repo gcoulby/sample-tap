@@ -2,6 +2,10 @@
 //   testhost tone    [rate] [frames] [seconds] [--no-ready] [--registered]
 //   testhost latency [rate] [frames] [seconds]
 //   testhost live    [rate] [frames] [seconds] obeys reset requests, like a real host
+//   testhost record  [rate] [frames] [seconds]   checks a 440 Hz tone arriving at the inputs
+//   testhost source  <hz> <seconds> <output name part> [--child <exe>]   plays a tone (run a copy named after an app)
+//            --app <exe> captures that app without touching the saved settings
+//   testhost tree    <seconds> <output name part>  sound process plus a launched discordsim.exe
 //   testhost panel                            opens the settings window
 //   testhost cycle   [rate] [frames]          repeated create/start/stop/dispose
 // Also: --load <ms> busy time per callback, --headroom <frames> override the safety margin.
@@ -22,6 +26,8 @@
 #include "asiosys.h"
 #include "asio.h"
 #include "iasiodrv.h"
+#include "config.h"
+#include "devices.h"
 #include "ids.h"
 #include "status.h"
 using namespace Microsoft::WRL;
@@ -143,7 +149,48 @@ static std::atomic<int> g_resets;
 static std::vector<double> g_times, g_sent;
 static long long g_inputNonZero;
 
+// Checks the recorded tone as it arrives, so long runs need no memory.
+struct Check {
+    double k = 0, x1 = 0, x2 = 0, worst = 0, peak = 0, minPeak = 1, blockPeak = 0;
+    double at[8] = {}, size[8] = {};
+    double s1 = 0, c1 = 0;  // 1 kHz detector: the "Discord" stand-in
+    unsigned long long n = 0, heard = 0, clicks = 0, last = 0;
+    void add(double v) {
+        ++n;
+        s1 += v * sin(2 * 3.14159265358979 * 1000 * double(n) / g_rate);
+        c1 += v * cos(2 * 3.14159265358979 * 1000 * double(n) / g_rate);
+        peak = (std::max)(peak, std::fabs(v));
+        blockPeak = (std::max)(blockPeak, std::fabs(v));
+        if (n % 4800 == 0) {  // about every 0.1 s
+            if (blockPeak > 0.01) ++heard;
+            blockPeak = 0;
+        }
+        const double r = std::fabs(v + x2 - k * x1);
+        // Windows' own 48 to 96 kHz conversion leaves a steady trace just above 0.001.
+        if (heard > 2 && r > (g_rate > 50000 ? 0.003 : 0.001)) {
+            worst = (std::max)(worst, r);
+            if (n - last > 200) {
+                if (clicks < 8) at[clicks] = double(n) / g_rate, size[clicks] = r;
+                ++clicks;
+            }
+            last = n;
+        }
+        x2 = x1;
+        x1 = v;
+    }
+    double other() const { return n ? 2 * std::sqrt(s1 * s1 + c1 * c1) / double(n) : 0; }
+};
+static Check g_check;
+static bool g_record;
+
 static void onSwitch(ASIOInt32 half, ASIOBool) {
+    if (g_record) {
+        const auto* in = static_cast<const ASIOInt32*>(g_buf[0].buffers[half]);
+        for (int i = 0; i < g_frames; ++i) g_check.add(in[i] / 2147483648.0);
+        for (int c = 2; c < 4; ++c) memset(g_buf[c].buffers[half], 0, size_t(g_frames) * 4);
+        if (g_ready) g_drv->outputReady();
+        return;
+    }
     const double t = qpcMs();
     if (g_times.size() < g_times.capacity()) g_times.push_back(t);
     const auto every = static_cast<unsigned long long>(g_rate / 2);
@@ -194,21 +241,92 @@ static bool create() {
     return e == ASE_OK;
 }
 
+static int playSource(double hz, int secs, const std::string& out, const std::string& child) {
+    const std::wstring match(out.begin(), out.end());
+    PROCESS_INFORMATION pi{};
+    if (!child.empty()) {
+        STARTUPINFOA si{};
+        si.cb = sizeof si;
+        std::string cmd = child + " source 1000 " + std::to_string(secs) + " \"" + out + "\"";
+        if (!CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) return printf("child failed\n"), 1;
+    }
+    ComPtr<IMMDeviceEnumerator> en;
+    ComPtr<IMMDevice> dev;
+    ComPtr<IAudioClient> c;
+    ComPtr<IAudioRenderClient> r;
+    CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en));
+    forEachDevice(en.Get(), eRender, [&](IMMDevice* d) {
+        if (deviceName(d).find(match) == std::wstring::npos) return true;
+        dev = d;
+        return false;
+    });
+    if (!dev) return printf("no such output\n"), 1;
+    WAVEFORMATEX f{WAVE_FORMAT_IEEE_FLOAT, 2, 48000, 384000, 8, 32, 0};
+    HRESULT hr = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(c.GetAddressOf()));
+    if (SUCCEEDED(hr)) hr = c->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, 2000000, 0, &f, nullptr);
+    UINT32 size = 0;
+    if (SUCCEEDED(hr)) hr = c->GetBufferSize(&size);
+    if (SUCCEEDED(hr)) hr = c->GetService(IID_PPV_ARGS(&r));
+    if (FAILED(hr)) return printf("source failed %08lX\n", hr), 1;
+    unsigned long long p = 0;
+    const double end = qpcMs() + secs * 1000.0;
+    for (bool started = false; qpcMs() < end;) {
+        UINT32 pad = 0;
+        c->GetCurrentPadding(&pad);
+        BYTE* b = nullptr;
+        const UINT32 n = size - pad;
+        if (n && SUCCEEDED(r->GetBuffer(n, &b))) {
+            for (UINT32 i = 0; i < n; ++i, ++p) reinterpret_cast<float*>(b)[i * 2] = reinterpret_cast<float*>(b)[i * 2 + 1] = float(0.1 * sin(2 * 3.14159265358979 * hz * double(p) / 48000));
+            r->ReleaseBuffer(n, 0);
+        }
+        if (!started) c->Start(), started = true;
+        Sleep(20);
+    }
+    c->Stop();
+    if (pi.hProcess) WaitForSingleObject(pi.hProcess, 3000);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     std::vector<std::string> a;
     bool registered = false;
     int headroom = 0;
+    std::string child, app;
     for (int i = 1; i < argc; ++i) {
         const std::string s = argv[i];
         if (s == "--no-ready") g_ready = false;
         else if (s == "--registered") registered = true;
         else if (s == "--verbose") g_verbose = true;
+        else if (s == "--app" && i + 1 < argc) app = argv[++i];
+        else if (s == "--child" && i + 1 < argc) child = argv[++i];
         else if (s == "--load" && i + 1 < argc) g_loadMs = atof(argv[++i]);
         else if (s == "--headroom" && i + 1 < argc) headroom = atoi(argv[++i]);
         else a.push_back(s);
     }
     const std::string mode = a.size() > 0 ? a[0] : "tone";
+    if (mode == "tree" && a.size() > 2) {
+        // Laid out like Edge: a parent with its own sound process, which also launched "Discord".
+        wchar_t me[MAX_PATH];
+        GetModuleFileNameW(nullptr, me, MAX_PATH);
+        HANDLE h[2]{};
+        for (int i = 0; i < 2; ++i) {
+            STARTUPINFOW si{};
+            si.cb = sizeof si;
+            PROCESS_INFORMATION pi{};
+            const std::string rest = std::string(i ? " source 1000 " : " source 440 ") + a[1] + " \"" + a[2] + "\"";
+            std::wstring cmd = (i ? std::wstring(L"discordsim.exe") : L"\"" + std::wstring(me) + L"\"") + std::wstring(rest.begin(), rest.end());
+            if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) return printf("tree failed\n"), 1;
+            CloseHandle(pi.hThread);
+            h[i] = pi.hProcess;
+        }
+        WaitForMultipleObjects(2, h, TRUE, INFINITE);
+        return 0;
+    }
+    if (mode == "source" && a.size() > 3) {
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        return playSource(atof(a[1].c_str()), atoi(a[2].c_str()), a[3], child);
+    }
     if (a.size() > 1) g_rate = atof(a[1].c_str());
     if (a.size() > 2) g_frames = atoi(a[2].c_str());
     const int secs = a.size() > 3 ? atoi(a[3].c_str()) : 5;
@@ -237,6 +355,10 @@ int main(int argc, char** argv) {
         g_drv->getErrorMessage(m);
         return printf("init failed: %s\n", m), 1;
     }
+    if (!app.empty()) {
+        std::wstring wide(app.begin(), app.end());
+        g_drv->future(kSampleTapTestApp, wide.data());
+    }
     if (headroom) g_drv->future(kSampleTapHeadroom, &headroom);
     if (g_drv->setSampleRate(g_rate) != ASE_OK) return printf("rate refused\n"), 1;
 
@@ -244,6 +366,30 @@ int main(int argc, char** argv) {
         const auto e = g_drv->controlPanel();
         g_drv->Release();
         return printf("controlPanel returned %d\n", e), e == ASE_OK ? 0 : 1;
+    }
+    if (mode == "record") {
+        g_record = true;
+        g_check.k = 2 * cos(2 * 3.14159265358979 * 440 / g_rate);
+        if (!create() || g_drv->start() != ASE_OK) return printf("start failed\n"), 1;
+        SampleTapStats s{};
+        const double t0 = qpcMs();
+        double shown = 0;
+        while (qpcMs() - t0 < secs * 1000.0) {
+            Sleep(100);
+            g_drv->future(kSampleTapStats, &s);
+            const double at = (qpcMs() - t0) / 1000;
+            if (g_verbose && at - shown >= (secs > 120 ? 60 : 2)) {
+                shown = at;
+                printf("  %5.0f s: state %d, correction %+.1f ppm, fill %.0f, input gaps %llu, clicks %llu, underruns %llu\n", at, s.inputState, s.inputPpm, s.inputFill, s.inputGaps, g_check.clicks, s.underruns);
+            }
+        }
+        g_drv->stop();
+        g_drv->disposeBuffers();
+        g_drv->Release();
+        for (unsigned i = 0; g_verbose && i < 8 && i < g_check.clicks; ++i) printf("  click at %.3f s, size %.5f\n", g_check.at[i], g_check.size[i]);
+        printf("record %.0f Hz %d frames: heard %.1f of %.1f s, peak %.4f, clicks %llu (worst %.2g), 1 kHz level %.6f, gaps %llu, correction %+.1f ppm, state %d, input error %08lX, underruns %llu\n",
+               g_rate, g_frames, double(g_check.heard) * 4800 / g_rate, double(g_check.n) / g_rate, g_check.peak, g_check.clicks, g_check.worst, g_check.other(), s.inputGaps, s.inputPpm, s.inputState, s.inputError, s.underruns);
+        return 0;
     }
     if (mode == "live") {
         const HANDLE m = OpenFileMappingW(FILE_MAP_READ, FALSE, kStatusName);
@@ -371,7 +517,7 @@ int main(int argc, char** argv) {
         worst = (std::max)(worst, r);
         if (r > 2e-4 && i - prev > 100) { ++clicks; prev = i; }
     }
-    const bool ok = last > first + 2 * trim && peak > 0.001f && !clicks && !s.underruns && !g_inputNonZero;
+    const bool ok = last > first + 2 * trim && peak > 0.001f && !clicks && !s.underruns;
     printf("  captured %.2f s of tone, peak %.4f, clicks %d, worst residual %.2g\n", double(last - first) / cap.rate, peak, clicks, worst);
     printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;

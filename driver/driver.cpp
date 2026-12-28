@@ -1,4 +1,4 @@
-// SampleTap driver. Inputs are silent until phase 3.
+// SampleTap driver.
 #include <windows.h>
 #include <avrt.h>
 #include <algorithm>
@@ -13,6 +13,7 @@
 #include "iasiodrv.h"
 #include "config.h"
 #include "ids.h"
+#include "input.h"
 #include "output.h"
 #include "status.h"
 
@@ -78,7 +79,7 @@ public:
                    : ASIOFalse;
     }
     void getDriverName(char* n) noexcept override { strcpy_s(n, 32, "SampleTap"); }
-    ASIOInt32 getDriverVersion() noexcept override { return 2; }
+    ASIOInt32 getDriverVersion() noexcept override { return 3; }
     void getErrorMessage(char* s) noexcept override { strcpy_s(s, 124, error_); }
 
     ASIOError start() noexcept override {
@@ -92,6 +93,7 @@ public:
             position_ = 0;
             stamp_ = nowNs();
             resetWanted_ = false;
+            in_.start();
             running_ = true;
             thread_ = std::thread([this] { run(); });
             return ASE_OK;
@@ -104,6 +106,7 @@ public:
             if (thread_.joinable() && !onAudioThread()) {
                 SetEvent(out_.event());
                 thread_.join();
+                in_.stop();
             }
             return ASE_OK;
         });
@@ -117,7 +120,7 @@ public:
     ASIOError getLatencies(ASIOInt32* in, ASIOInt32* out) noexcept override {
         if (!in || !out) return ASE_InvalidParameter;
         const int n = created_ ? frames_ : int(loadConfig().frames);
-        *in = n;
+        *in = int(created_ ? in_.latency() : unsigned(n) + unsigned(rate_ / 40));
         // Queue plus one engine pass; matches what `testhost latency` measures.
         *out = n + int(created_ ? out_.target + out_.period : unsigned(rate_ / 40));
         return ASE_OK;
@@ -148,6 +151,7 @@ public:
                 out_.open(unsigned(rate_), unsigned(frames_));
                 return fail("The output could not be opened at that sample rate.", hr);
             }
+            in_.prepare(unsigned(rate_), unsigned(frames_), out_.period);
         }
         return ASE_OK;
     }
@@ -200,6 +204,8 @@ public:
                 out_.close();
                 return fail("The output device could not be opened.", hr);
             }
+            in_.prepare(unsigned(rate_), unsigned(frames), out_.period);
+            captured_.assign(size_t(frames) * 2, 0.f);
             memcpy(active_, seen, sizeof seen);
             for (int i = 0; i < n; ++i)
                 for (int b = 0; b < 2; ++b)
@@ -251,9 +257,14 @@ public:
         if (sel == kSampleTapStats && p) {
             *static_cast<SampleTapStats*>(p) = {callbacks_, underruns_, late_, out_.mixRate, out_.mixChannels,
                                                 out_.period, out_.bufferFrames, out_.target, out_.lowLatency,
-                                                hostSignals_, lastError_};
+                                                hostSignals_, lastError_, int(in_.state()), in_.gaps(), in_.ppm(), in_.fill(),
+                                                in_.lastError()};
             return ASE_SUCCESS;
         }
+        if (sel == kSampleTapTestApp && p && !running_) return guard([&]() -> ASIOError {
+            in_.testApp = static_cast<const wchar_t*>(p);
+            return ASE_SUCCESS;
+        });
         if (sel == kSampleTapHeadroom && p && !created_) {
             out_.headroom = UINT32(*static_cast<int*>(p));
             return ASE_SUCCESS;
@@ -306,6 +317,7 @@ private:
                 // Also catches a change made between loading and arming the notification.
                 Config now = loadConfig();
                 if (now.outputId != seen.outputId || now.frames != seen.frames) resetWanted_ = true;
+                if (now.inputId != seen.inputId || now.inputIsDevice != seen.inputIsDevice) in_.settingsChanged();
                 seen = std::move(now);
                 if (WaitForMultipleObjects(2, both, FALSE, INFINITE) != WAIT_OBJECT_0 + 1) break;
                 if (WaitForSingleObject(watchQuit_, 150) == WAIT_OBJECT_0) break;  // let all values land
@@ -320,6 +332,19 @@ private:
     // Gets one block from the host. Audio thread.
     void pull() noexcept {
         const int half = block_;
+        const float decay = 1.f - float((std::min)(1.0, frames_ / (rate_ * 0.25)));
+        in_.read(captured_.data(), unsigned(frames_));
+        for (int ch = 0; ch < 2; ++ch) {
+            ASIOInt32* d = active_[0][ch] ? buffer(0, ch, half) : nullptr;
+            float peak = status_->inPeak[ch] * decay;
+            for (int i = 0; i < frames_; ++i) {
+                const float v = std::clamp(captured_[size_t(i) * 2 + ch], -1.f, 1.f);
+                peak = (std::max)(peak, std::fabs(v));
+                if (d) d[i] = ASIOInt32(v * 2147483647.0);
+            }
+            status_->inPeak[ch] = peak;
+        }
+        status_->inputState = in_.state();
         ResetEvent(readyEvent_);
         stamp_ = nowNs();
         if (timeInfo_) {
@@ -342,7 +367,6 @@ private:
             const DWORD ms = 1 + DWORD(frames_ * 1000 / rate_);
             if (WaitForSingleObject(readyEvent_, ms) != WAIT_OBJECT_0) ++late_;
         }
-        const float decay = 1.f - float((std::min)(1.0, frames_ / (rate_ * 0.25)));
         for (int ch = 0; ch < 2; ++ch) {
             const ASIOInt32* s = buffer(1, ch, play);
             float* d = mixed_.data() + ch;
@@ -392,7 +416,7 @@ private:
         }
         out_.stop();
         status_->heartbeat = 0;
-        status_->outPeak[0] = status_->outPeak[1] = 0.f;
+        status_->outPeak[0] = status_->outPeak[1] = status_->inPeak[0] = status_->inPeak[1] = 0.f;
         if (FAILED(hr)) {
             lastError_ = hr;
             running_ = false;
@@ -404,13 +428,14 @@ private:
 
     std::atomic<ULONG> refs_{1};
     Output out_;
+    Input in_;
     std::thread thread_, watcher_;
     HANDLE watchQuit_ = nullptr, map_ = nullptr;
     Status unshared_{};
     Status *mapped_ = nullptr, *status_ = &unshared_;
     std::atomic<bool> resetWanted_{false};
     std::vector<ASIOInt32> mem_;
-    std::vector<float> mixed_;
+    std::vector<float> mixed_, captured_;
     ASIOCallbacks cb_{};
     HANDLE readyEvent_ = nullptr;
     double rate_ = 48000;

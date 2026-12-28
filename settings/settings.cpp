@@ -2,14 +2,13 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <commctrl.h>
-#include <audiopolicy.h>
 #include <endpointvolume.h>
-#include <tlhelp32.h>
 #include <algorithm>
 #include <cmath>
 #include <map>
 #include <string>
 #include <vector>
+#include "apps.h"
 #include "config.h"
 #include "devices.h"
 #include "status.h"
@@ -47,18 +46,6 @@ const wchar_t* const kSizeText[] = {L"128 samples (lightest)", L"256 samples (re
 
 int px(int v) { return MulDiv(v, g_dpi, 96); }
 HWND item(int id) { return GetDlgItem(g_wnd, id); }
-std::wstring lower(std::wstring s) {
-    CharLowerBuffW(s.data(), DWORD(s.size()));
-    return s;
-}
-
-// Apps that must never be offered: voice chat, the sampler itself, and mixers that carry everyone's sound.
-bool blocked(const std::wstring& exe) {
-    for (const wchar_t* p : {L"discord", L"maschine", L"steelseries", L"sampletap", L"audiodg", L"voicemeeter", L"testhost"})
-        if (exe.rfind(p, 0) == 0) return true;
-    return false;
-}
-
 // "SteelSeries Sonar - Media (SteelSeries Sonar Virtual Audio Device)" is too long to read.
 std::wstring shortName(const std::wstring& s) {
     return s.rfind(L"SteelSeries Sonar - ", 0) == 0 ? s.substr(0, s.find(L" (")) : s;
@@ -97,14 +84,9 @@ std::wstring appName(const std::wstring& path) {
 }
 
 bool processExists(const std::wstring& exe) {
-    bool found = false;
-    const HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return false;
-    PROCESSENTRY32W p{};
-    p.dwSize = sizeof p;
-    for (BOOL ok = Process32FirstW(snap, &p); ok && !found; ok = Process32NextW(snap, &p)) found = lower(p.szExeFile) == exe;
-    CloseHandle(snap);
-    return found;
+    for (const auto& [pid, p] : listProcesses())
+        if (p.exe == exe) return true;
+    return false;
 }
 
 void fill(int id, std::vector<Choice>& current, std::vector<Choice> next, const std::wstring& selected, bool selectedIsDevice) {
@@ -134,31 +116,17 @@ void refreshLists() {
         const std::wstring name = shortName(deviceName(d));
         // Playing into Sonar's microphone channel would send Maschine to Discord.
         if (name != L"SteelSeries Sonar - Microphone") outputs.push_back({true, deviceId(d), name, name});
-        ComPtr<IAudioSessionManager2> mgr;
-        ComPtr<IAudioSessionEnumerator> sessions;
-        int n = 0;
-        if (FAILED(d->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(mgr.GetAddressOf()))) ||
-            FAILED(mgr->GetSessionEnumerator(&sessions)) || FAILED(sessions->GetCount(&n)))
-            return true;
-        for (int i = 0; i < n; ++i) {
-            ComPtr<IAudioSessionControl> c;
-            ComPtr<IAudioSessionControl2> c2;
-            DWORD pid = 0;
-            AudioSessionState state = AudioSessionStateExpired;
-            if (FAILED(sessions->GetSession(i, &c)) || FAILED(c.As(&c2)) || c2->IsSystemSoundsSession() == S_OK ||
-                FAILED(c2->GetProcessId(&pid)) || !pid || FAILED(c->GetState(&state)) || state == AudioSessionStateExpired)
-                continue;
+        forEachSession(d, [&](DWORD pid, IAudioSessionControl* c, bool) {
             const std::wstring path = processPath(pid);
-            if (path.empty()) continue;
-            const std::wstring exe = lower(path.substr(path.find_last_of(L'\\') + 1));
-            if (blocked(exe)) continue;
+            if (path.empty()) return;
+            const std::wstring exe = lowerCase(path.substr(path.find_last_of(L'\\') + 1));
+            if (blockedApp(exe)) return;
             apps[exe] = appName(path);
-            if (!g_cfg.inputIsDevice && exe == g_cfg.inputId) {
-                g_appHasAudio = true;
-                ComPtr<IAudioMeterInformation> m;
-                if (SUCCEEDED(c.As(&m))) g_inMeters.push_back(m);
-            }
-        }
+            if (g_cfg.inputIsDevice || exe != g_cfg.inputId) return;
+            g_appHasAudio = true;
+            ComPtr<IAudioMeterInformation> m;
+            if (SUCCEEDED(c->QueryInterface(IID_PPV_ARGS(&m)))) g_inMeters.push_back(m);
+        });
         return true;
     });
     // Edge and the current choice are always offered, even when closed.
@@ -217,15 +185,19 @@ void refreshStatus() {
     if (!g_appRunning) {
         text = g_cfg.inputName + (g_cfg.inputIsDevice ? L" isn't connected." : L" isn't running.");
         colour = kAmber;
+    } else if (driverRunning() && g_status->inputState != 1) {
+        // 1 is Input::Attached
+        text = g_status->inputState == 2 ? g_cfg.inputName + L" can't be captured right now. Retrying..." : L"Waiting for " + g_cfg.inputName + L" to play something...";
+        colour = g_status->inputState == 2 ? kAmber : kGrey;
     } else if (g_cfg.inputIsDevice) {
         text = g_cfg.inputName + L" is connected.";
     } else if (g_lastSound && now - g_lastSound < 1500) {
-        text = g_cfg.inputName + L" is playing.";
+        text = g_cfg.inputName + L" is playing." + (driverRunning() ? L" Press record in Maschine to sample it." : L"");
     } else {
         text = g_cfg.inputName + L" is open but silent.";
         colour = kGrey;
     }
-    setText(kInText, text + L" Recording it in Maschine comes in the next version.");
+    setText(kInText, text);
     setColour(kInDot, g_inColour, colour);
 
     // Output
@@ -282,6 +254,8 @@ void refreshMeters() {
         float p = 0;
         if (SUCCEEDED(m->GetPeakValue(&p))) peak = (std::max)(peak, p);
     }
+    // While Maschine is running, show exactly what it receives.
+    if (driverRunning()) peak = (std::max)(g_status->inPeak[0].load(), g_status->inPeak[1].load());
     if (peak > 0.0005f) g_lastSound = GetTickCount64();
     held = (std::max)(peak, held * 0.88f);
     setMeter(kInMeter, held);

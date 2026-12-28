@@ -8,9 +8,15 @@ static const CLSID CLSID_SampleTap =
 constexpr int kSampleTapStats = 0x53545354;
 // Test only: frames of headroom above one device period (int*). 0 = automatic.
 constexpr int kSampleTapHeadroom = 0x53544852;
+// Test only: capture this exe (const wchar_t*) instead of the saved choice. Before start().
+constexpr int kSampleTapTestApp = 0x53544150;
 struct SampleTapStats {
     unsigned long long callbacks, underruns, lateHost;
     unsigned mixRate, mixChannels, periodFrames, deviceBufferFrames, targetFrames;
     int lowLatencyPath, usesOutputReady;
     long lastError;
+    int inputState;
+    unsigned long long inputGaps;
+    double inputPpm, inputFill;
+    long inputError;
 };

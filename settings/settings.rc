@@ -1,14 +1,14 @@
 #include <windows.h>
 1 RT_MANIFEST "settings.manifest"
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 0,2,0,0
-PRODUCTVERSION 0,2,0,0
+FILEVERSION 0,3,0,0
+PRODUCTVERSION 0,3,0,0
 BEGIN
   BLOCK "StringFileInfo" BEGIN
     BLOCK "080904B0" BEGIN
       VALUE "FileDescription", "SampleTap settings"
       VALUE "ProductName", "SampleTap"
-      VALUE "FileVersion", "0.2.0"
+      VALUE "FileVersion", "0.3.0"
     END
   END
   BLOCK "VarFileInfo" BEGIN

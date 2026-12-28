@@ -4,7 +4,7 @@
 [Setup]
 AppId=SampleTap
 AppName=SampleTap
-AppVersion=0.2.0
+AppVersion=0.3.0
 AppMutex=SampleTapSettingsOpen
 UninstallDisplayIcon={app}\SampleTapSettings.exe
 ; The settings are per user; the uninstaller removes them for the user running it.
