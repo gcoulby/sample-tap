@@ -5,13 +5,16 @@
 #include <atomic>
 #include <cmath>
 #include <memory>
+#include <mutex>
 #include <new>
+#include <string>
 #include <thread>
 #include <vector>
 #include "asiosys.h"
 #include "asio.h"
 #include "iasiodrv.h"
 #include "config.h"
+#include "devices.h"
 #include "ids.h"
 #include "input.h"
 #include "output.h"
@@ -32,7 +35,7 @@ class Driver final : public IASIO {
 public:
     Driver() {
         ++g_refs;
-        map_ = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(Status), kStatusName);
+        map_ = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(Status), statusName());
         if (map_) mapped_ = static_cast<Status*>(MapViewOfFile(map_, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Status)));
         status_ = mapped_ ? mapped_ : &unshared_;  // no meters, but audio still works
     }
@@ -67,9 +70,10 @@ public:
     ASIOBool init(void*) noexcept override {
         return guard([&]() -> ASIOError {
                    if (ready_) return ASE_OK;
-                   const HRESULT hr = out_.find(loadConfig().outputId);
-                   if (FAILED(hr)) return fail("No playback device was found.", hr);
-                   if (rateOk(out_.mixRate)) rate_ = out_.mixRate;
+                   const Config cfg = loadConfig();
+                   gain_ = gainFactor(cfg);
+                   // With no device at all we still load, and wait for one to appear.
+                   if (SUCCEEDED(out_.find(cfg.outputId)) && rateOk(out_.mixRate)) rate_ = out_.mixRate;
                    watchQuit_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
                    if (watchQuit_) watcher_ = std::thread([this] { watchSettings(); });
                    ready_ = true;
@@ -79,7 +83,7 @@ public:
                    : ASIOFalse;
     }
     void getDriverName(char* n) noexcept override { strcpy_s(n, 32, "SampleTap"); }
-    ASIOInt32 getDriverVersion() noexcept override { return 3; }
+    ASIOInt32 getDriverVersion() noexcept override { return 4; }
     void getErrorMessage(char* s) noexcept override { strcpy_s(s, 124, error_); }
 
     ASIOError start() noexcept override {
@@ -93,6 +97,7 @@ public:
             position_ = 0;
             stamp_ = nowNs();
             resetWanted_ = false;
+            gainNow_ = gain_;
             in_.start();
             running_ = true;
             thread_ = std::thread([this] { run(); });
@@ -145,13 +150,15 @@ public:
         const double old = rate_;
         rate_ = r;
         if (created_) {
-            const HRESULT hr = out_.open(unsigned(rate_), unsigned(frames_));
+            const HRESULT hr = out_.silent ? out_.openSilent(unsigned(rate_), unsigned(frames_)) : out_.open(unsigned(rate_), unsigned(frames_));
             if (FAILED(hr)) {
                 rate_ = old;
-                out_.open(unsigned(rate_), unsigned(frames_));
+                if (FAILED(out_.open(unsigned(rate_), unsigned(frames_)))) out_.openSilent(unsigned(rate_), unsigned(frames_));
+                publish();
                 return fail("The output could not be opened at that sample rate.", hr);
             }
             in_.prepare(unsigned(rate_), unsigned(frames_), out_.period);
+            publish();
         }
         return ASE_OK;
     }
@@ -201,8 +208,9 @@ public:
             HRESULT hr = out_.find(loadConfig().outputId);
             if (SUCCEEDED(hr)) hr = out_.open(unsigned(rate_), unsigned(frames));
             if (FAILED(hr)) {
-                out_.close();
-                return fail("The output device could not be opened.", hr);
+                // Refusing would make the host drop us. Run silently; watch() finds the device again.
+                lastError_ = hr;
+                if (FAILED(hr = out_.openSilent(unsigned(rate_), unsigned(frames)))) return fail("The output could not be opened.", hr);
             }
             in_.prepare(unsigned(rate_), unsigned(frames), out_.period);
             captured_.assign(size_t(frames) * 2, 0.f);
@@ -301,31 +309,84 @@ private:
         status_->frames = unsigned(frames_);
         status_->latencyFrames = unsigned(out);
         status_->dropouts = 0;
-        status_->fellBack = out_.fellBack;
+        status_->fellBack = out_.silent ? kOutputLost : out_.fellBack ? kOutputFellBack : kOutputChosen;
         wcsncpy_s(status_->outputId, out_.id.c_str(), _TRUNCATE);
         wcsncpy_s(status_->outputName, out_.name.c_str(), _TRUNCATE);
+        const std::lock_guard lock(openLock_);
+        open_ = {out_.id, unsigned(rate_), unsigned(frames_)};
+        lost_ = out_.silent;
     }
-    // Own thread. Asks the host to reopen us when the output or buffer size is changed.
+    // Own thread. Applies changed settings and keeps us on the right output device.
     void watchSettings() noexcept {
+        const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         HKEY key = nullptr;
-        if (RegCreateKeyExW(HKEY_CURRENT_USER, kConfigKey, 0, nullptr, 0, KEY_NOTIFY | KEY_READ, nullptr, &key, nullptr) != ERROR_SUCCESS) return;
+        RegCreateKeyExW(HKEY_CURRENT_USER, configKey(), 0, nullptr, 0, KEY_NOTIFY | KEY_READ, nullptr, &key, nullptr);
         const HANDLE changed = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         try {
             Config seen = loadConfig();
-            while (changed && RegNotifyChangeKeyValue(key, FALSE, REG_NOTIFY_CHANGE_LAST_SET, changed, TRUE) == ERROR_SUCCESS) {
-                const HANDLE both[] = {watchQuit_, changed};
-                // Also catches a change made between loading and arming the notification.
+            std::wstring asked;
+            ULONGLONG askedAt = 0;
+            DWORD wasMissing = 0;
+            if (testing()) readConfigNumber(L"TestMissing", wasMissing);
+            bool armed = false;
+            while (changed) {
+                // Armed before loading, so no change is missed.
+                if (!armed && key) armed = RegNotifyChangeKeyValue(key, FALSE, REG_NOTIFY_CHANGE_LAST_SET, changed, TRUE) == ERROR_SUCCESS;
                 Config now = loadConfig();
+                gain_ = gainFactor(now);
                 if (now.outputId != seen.outputId || now.frames != seen.frames) resetWanted_ = true;
                 if (now.inputId != seen.inputId || now.inputIsDevice != seen.inputIsDevice) in_.settingsChanged();
+                if (testing()) {
+                    DWORD missing = 0;
+                    readConfigNumber(L"TestMissing", missing);
+                    if (missing > wasMissing) testLose_ = true;
+                    wasMissing = missing;
+                }
+                checkOutput(now, asked, askedAt);
                 seen = std::move(now);
-                if (WaitForMultipleObjects(2, both, FALSE, INFINITE) != WAIT_OBJECT_0 + 1) break;
-                if (WaitForSingleObject(watchQuit_, 150) == WAIT_OBJECT_0) break;  // let all values land
+                const HANDLE both[] = {watchQuit_, changed};
+                const DWORD w = WaitForMultipleObjects(2, both, FALSE, 1000);
+                if (w == WAIT_OBJECT_0 || w == WAIT_FAILED) break;
+                if (w == WAIT_OBJECT_0 + 1) {
+                    armed = false;
+                    if (WaitForSingleObject(watchQuit_, 100) == WAIT_OBJECT_0) break;  // let all values land
+                }
             }
         } catch (...) {
         }
+        if (key) RegCloseKey(key);
         if (changed) CloseHandle(changed);
-        RegCloseKey(key);
+        if (SUCCEEDED(co)) CoUninitialize();
+    }
+    static float gainFactor(const Config& c) { return std::pow(10.f, float(c.gain) / 20.f); }
+    // Asks the host to reopen us when the device we should be using isn't the one we are
+    // using: it was unplugged, came back, or Windows' default moved while we follow it.
+    void checkOutput(const Config& cfg, std::wstring& asked, ULONGLONG& askedAt) {
+        Opened now;
+        {
+            const std::lock_guard lock(openLock_);
+            now = open_;
+        }
+        if (!created_ || !running_ || !now.frames) return;
+        Microsoft::WRL::ComPtr<IMMDeviceEnumerator> en;
+        Microsoft::WRL::ComPtr<IMMDevice> d;
+        bool fellBack = false;
+        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) ||
+            FAILED(findOutput(en.Get(), cfg.outputId, d, fellBack)))
+            return;  // nothing to move to yet
+        const std::wstring wanted = deviceId(d.Get());
+        const bool lost = lost_;
+        if (!lost && wanted == now.id) {
+            asked.clear();
+            return;
+        }
+        if (wanted == asked && (!lost || GetTickCount64() - askedAt < 5000)) return;
+        // Only disturb the host if the device really opens.
+        Output probe;
+        if (FAILED(probe.find(cfg.outputId)) || FAILED(probe.open(now.rate, now.frames))) return;
+        asked = wanted;
+        askedAt = GetTickCount64();
+        resetWanted_ = true;
     }
     ASIOInt32* buffer(int dir, int ch, int half) { return mem_.data() + size_t(frames_) * (dir * 4 + ch * 2 + half); }
 
@@ -334,13 +395,16 @@ private:
         const int half = block_;
         const float decay = 1.f - float((std::min)(1.0, frames_ / (rate_ * 0.25)));
         in_.read(captured_.data(), unsigned(frames_));
+        // Glide to a new gain over one block, so moving the slider doesn't click.
+        const float from = gainNow_, to = gain_, slope = (to - from) / float(frames_);
+        gainNow_ = to;
         for (int ch = 0; ch < 2; ++ch) {
             ASIOInt32* d = active_[0][ch] ? buffer(0, ch, half) : nullptr;
             float peak = status_->inPeak[ch] * decay;
             for (int i = 0; i < frames_; ++i) {
-                const float v = std::clamp(captured_[size_t(i) * 2 + ch], -1.f, 1.f);
+                const float v = captured_[size_t(i) * 2 + ch] * (from + slope * float(i));
                 peak = (std::max)(peak, std::fabs(v));
-                if (d) d[i] = ASIOInt32(v * 2147483647.0);
+                if (d) d[i] = ASIOInt32(std::clamp(v, -1.f, 1.f) * 2147483647.0);
             }
             status_->inPeak[ch] = peak;
         }
@@ -382,25 +446,61 @@ private:
         position_ += unsigned(frames_);
     }
 
+    void askForReset() noexcept {
+        if (resetWanted_.exchange(false) && cb_.asioMessage) cb_.asioMessage(kAsioResetRequest, 0, nullptr, nullptr);
+    }
+    // The device has gone. Keep the host running on a timer until it reopens us, so it
+    // neither hangs nor gives up on the driver. Audio thread.
+    void runSilent() noexcept {
+        lost_ = true;
+        status_->fellBack = kOutputLost;
+        const HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        LARGE_INTEGER f, c;
+        QueryPerformanceFrequency(&f);
+        QueryPerformanceCounter(&c);
+        const double block = double(f.QuadPart) * frames_ / rate_;
+        double next = double(c.QuadPart);
+        while (running_) {
+            status_->heartbeat = GetTickCount64();
+            askForReset();
+            QueryPerformanceCounter(&c);
+            if (double(c.QuadPart) - next > double(f.QuadPart) / 5) next = double(c.QuadPart);  // don't race to catch up
+            if (double(c.QuadPart) >= next) {
+                pull();
+                next += block;
+                continue;
+            }
+            LARGE_INTEGER due;
+            due.QuadPart = -(std::max)(1ll, static_cast<long long>((next - double(c.QuadPart)) * 1e7 / double(f.QuadPart)));
+            const HANDLE waits[] = {out_.event(), timer};
+            if (timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) WaitForMultipleObjects(2, waits, FALSE, 1000);
+            else Sleep(1);
+        }
+        if (timer) CloseHandle(timer);
+    }
+
     void run() noexcept {
         const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         DWORD task = 0;
         const HANDLE mm = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task);
-        HRESULT hr = out_.prefillAndStart();
+        HRESULT hr = out_.silent ? S_OK : out_.prefillAndStart();
+        int stalls = 0;
         UINT32 left = 0;  // frames of mixed_ not yet written
-        while (running_ && SUCCEEDED(hr)) {
+        while (running_ && !out_.silent && SUCCEEDED(hr)) {
             if (WaitForSingleObject(out_.event(), 1000) != WAIT_OBJECT_0) {
                 UINT32 pad = 0;
                 hr = out_.padding(pad);  // tells us if the device has gone
+                if (SUCCEEDED(hr) && ++stalls >= 2) hr = AUDCLNT_E_DEVICE_INVALIDATED;  // it just went quiet
                 continue;
             }
+            stalls = 0;
             if (!running_) break;
             UINT32 pad = 0;
-            hr = out_.padding(pad);
+            hr = testLose_.exchange(false) ? AUDCLNT_E_DEVICE_INVALIDATED : out_.padding(pad);
             if (FAILED(hr)) break;
             if (pad == 0 && callbacks_ > 4) status_->dropouts = unsigned(++underruns_);
             status_->heartbeat = GetTickCount64();
-            if (resetWanted_.exchange(false) && cb_.asioMessage) cb_.asioMessage(kAsioResetRequest, 0, nullptr, nullptr);
+            askForReset();
             UINT32 want = pad < out_.target ? out_.target - pad : 0;
             while (want && running_) {
                 if (!left) {
@@ -415,13 +515,13 @@ private:
             }
         }
         out_.stop();
-        status_->heartbeat = 0;
-        status_->outPeak[0] = status_->outPeak[1] = status_->inPeak[0] = status_->inPeak[1] = 0.f;
         if (FAILED(hr)) {
             lastError_ = hr;
-            running_ = false;
-            if (cb_.asioMessage) cb_.asioMessage(kAsioResetRequest, 0, nullptr, nullptr);
+            resetWanted_ = true;
         }
+        if (running_) runSilent();
+        status_->heartbeat = 0;
+        status_->outPeak[0] = status_->outPeak[1] = status_->inPeak[0] = status_->inPeak[1] = 0.f;
         if (mm) AvRevertMmThreadCharacteristics(mm);
         if (SUCCEEDED(co)) CoUninitialize();
     }
@@ -433,14 +533,22 @@ private:
     HANDLE watchQuit_ = nullptr, map_ = nullptr;
     Status unshared_{};
     Status *mapped_ = nullptr, *status_ = &unshared_;
-    std::atomic<bool> resetWanted_{false};
+    std::atomic<bool> resetWanted_{false}, lost_{false}, testLose_{false};
+    struct Opened {
+        std::wstring id;
+        unsigned rate = 0, frames = 0;
+    } open_;
+    std::mutex openLock_;  // guards open_; never taken on the audio thread
+    std::atomic<float> gain_{1.f};
+    float gainNow_ = 1.f;  // audio thread
     std::vector<ASIOInt32> mem_;
     std::vector<float> mixed_, captured_;
     ASIOCallbacks cb_{};
     HANDLE readyEvent_ = nullptr;
     double rate_ = 48000;
     int frames_ = 0, block_ = 0;
-    bool ready_ = false, created_ = false, timeInfo_ = false;
+    std::atomic<bool> created_{false};
+    bool ready_ = false, timeInfo_ = false;
     bool active_[2][2] = {};
     std::atomic<bool> running_{false}, hostSignals_{false};
     std::atomic<unsigned long long> position_{0}, stamp_{0}, callbacks_{0}, underruns_{0}, late_{0};

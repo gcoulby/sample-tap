@@ -4,7 +4,11 @@
 [Setup]
 AppId=SampleTap
 AppName=SampleTap
-AppVersion=0.3.0
+AppVersion=0.4.0
+VersionInfoVersion=0.4.0
+SetupIconFile=..\settings\SampleTap.ico
+; We ask for Maschine to be closed ourselves; never close it with unsaved work.
+CloseApplications=no
 AppMutex=SampleTapSettingsOpen
 UninstallDisplayIcon={app}\SampleTapSettings.exe
 ; The settings are per user; the uninstaller removes them for the user running it.
@@ -33,6 +37,45 @@ Filename: "{app}\SampleTapSettings.exe"; Description: "Open SampleTap settings";
 Root: HKLM64; Subkey: "Software\Classes\CLSID\{#Clsid}"; ValueType: string; ValueData: "SampleTap"; Flags: uninsdeletekey
 Root: HKLM64; Subkey: "Software\Classes\CLSID\{#Clsid}\InprocServer32"; ValueType: string; ValueData: "{app}\SampleTap.dll"
 Root: HKLM64; Subkey: "Software\Classes\CLSID\{#Clsid}\InprocServer32"; ValueType: string; ValueName: "ThreadingModel"; ValueData: "Both"
+; Shared with other audio drivers, so only removed if nothing else is in it.
+Root: HKLM64; Subkey: "Software\ASIO"; Flags: uninsdeletekeyifempty
 Root: HKLM64; Subkey: "Software\ASIO\SampleTap"; ValueType: string; ValueName: "CLSID"; ValueData: "{#Clsid}"; Flags: uninsdeletekey
 Root: HKLM64; Subkey: "Software\ASIO\SampleTap"; ValueType: string; ValueName: "Description"; ValueData: "SampleTap"
 Root: HKCU; Subkey: "Software\SampleTap"; Flags: dontcreatekey uninsdeletekey
+[Code]
+// The driver file can't be replaced or removed while Maschine has it loaded.
+function DriverInUse(): Boolean;
+var
+  F: TFileStream;
+  Name: String;
+begin
+  Result := False;
+  Name := ExpandConstant('{app}\SampleTap.dll');
+  if not FileExists(Name) then Exit;
+  try
+    F := TFileStream.Create(Name, fmOpenReadWrite or fmShareExclusive);
+    F.Free;
+  except
+    Result := True;
+  end;
+end;
+
+function DriverFree(): Boolean;
+begin
+  Result := not DriverInUse();
+  while not Result do begin
+    if SuppressibleMsgBox('Maschine is using SampleTap. Save your work, close Maschine, then click Retry.',
+                          mbInformation, MB_RETRYCANCEL, IDCANCEL) <> IDRETRY then Exit;
+    Result := not DriverInUse();
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  if not DriverFree() then Result := 'Nothing was changed. Close Maschine, then run this again.';
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  Result := DriverFree();
+end;

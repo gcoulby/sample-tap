@@ -18,7 +18,7 @@ namespace {
 constexpr wchar_t kClass[] = L"SampleTapSettings", kMeterClass[] = L"SampleTapMeter";
 constexpr COLORREF kText = RGB(32, 32, 32), kMuted = RGB(96, 96, 96), kGreen = RGB(16, 124, 65),
                    kAmber = RGB(176, 90, 0), kGrey = RGB(140, 140, 140);
-enum { kInput = 100, kOutput, kBuffer, kInMeter, kOutMeterL, kOutMeterR, kInDot, kInText, kOutDot, kOutText, kLabel };
+enum { kInput = 100, kOutput, kBuffer, kInMeter, kOutMeterL, kOutMeterR, kInDot, kInText, kOutDot, kOutText, kGain, kGainText, kLabel };
 enum { kFastTimer = 1, kSlowTimer };
 
 struct Choice {
@@ -36,7 +36,7 @@ std::vector<Choice> g_inputs, g_outputs;
 std::vector<ComPtr<IAudioMeterInformation>> g_inMeters;
 std::map<std::wstring, std::wstring> g_descriptions;  // by exe path
 bool g_appRunning, g_appHasAudio, g_saveFailed;
-ULONGLONG g_lastSound, g_changedAt, g_dropAt;
+ULONGLONG g_lastSound, g_changedAt, g_dropAt, g_clipAt;
 unsigned g_drops;
 COLORREF g_inColour = kGrey, g_outColour = kGrey;
 HANDLE g_map;
@@ -107,7 +107,9 @@ void fill(int id, std::vector<Choice>& current, std::vector<Choice> next, const 
 }
 
 void refreshLists() {
-    if (!g_enum) return;
+    // Windows' audio service may have restarted since last time.
+    g_enum.Reset();
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&g_enum)))) return;
     std::map<std::wstring, std::wstring> apps;  // exe -> name
     std::vector<Choice> outputs, inputs;
     g_inMeters.clear();
@@ -170,7 +172,7 @@ void setColour(int id, COLORREF& slot, COLORREF c) {
 
 bool driverRunning() {
     if (!g_status) {
-        g_map = OpenFileMappingW(FILE_MAP_READ, FALSE, kStatusName);
+        g_map = OpenFileMappingW(FILE_MAP_READ, FALSE, statusName());
         if (g_map) g_status = static_cast<const Status*>(MapViewOfFile(g_map, FILE_MAP_READ, 0, 0, sizeof(Status)));
         if (!g_status && g_map) CloseHandle(g_map), g_map = nullptr;
     }
@@ -189,6 +191,9 @@ void refreshStatus() {
         // 1 is Input::Attached
         text = g_status->inputState == 2 ? g_cfg.inputName + L" can't be captured right now. Retrying..." : L"Waiting for " + g_cfg.inputName + L" to play something...";
         colour = g_status->inputState == 2 ? kAmber : kGrey;
+    } else if (g_clipAt && now - g_clipAt < 3000) {
+        text = L"Too loud, so recordings will distort. Turn the gain down.";
+        colour = kAmber;
     } else if (g_cfg.inputIsDevice) {
         text = g_cfg.inputName + L" is connected.";
     } else if (g_lastSound && now - g_lastSound < 1500) {
@@ -223,6 +228,9 @@ void refreshStatus() {
                 text = L"Maschine hasn't picked up your change. Restart Maschine to apply it.";
                 colour = kAmber;
             }
+        } else if (g_status->fellBack == kOutputLost) {
+            text = (g_cfg.outputName.empty() ? std::wstring(L"The output") : g_cfg.outputName) + L" isn't available, so Maschine is silent. Sound returns by itself when it's back.";
+            colour = kAmber;
         } else if (g_status->fellBack) {
             text = g_cfg.outputName + L" isn't connected. Playing through " + playing + L" instead.";
             colour = kAmber;
@@ -254,9 +262,12 @@ void refreshMeters() {
         float p = 0;
         if (SUCCEEDED(m->GetPeakValue(&p))) peak = (std::max)(peak, p);
     }
+    const float gain = std::pow(10.f, float(g_cfg.gain) / 20.f);
+    peak *= gain;
     // While Maschine is running, show exactly what it receives.
     if (driverRunning()) peak = (std::max)(g_status->inPeak[0].load(), g_status->inPeak[1].load());
-    if (peak > 0.0005f) g_lastSound = GetTickCount64();
+    if (peak > 0.0005f * gain) g_lastSound = GetTickCount64();
+    if (peak > 1.f) g_clipAt = GetTickCount64();
     held = (std::max)(peak, held * 0.88f);
     setMeter(kInMeter, held);
     const bool on = driverRunning();
@@ -300,17 +311,22 @@ void layout() {
     g_bold = CreateFontIndirectW(&f);
     struct Place { int id, x, y, w, h; };
     static constexpr Place places[] = {
-        {kLabel, 20, 16, 400, 20},      {kInput, 20, 40, 420, 300},     {kInMeter, 20, 78, 420, 8},
-        {kInDot, 20, 94, 14, 20},       {kInText, 38, 94, 402, 40},
-        {kLabel + 1, 20, 150, 400, 20}, {kOutput, 20, 174, 420, 300},   {kOutMeterL, 20, 212, 420, 8},
-        {kOutMeterR, 20, 223, 420, 8},  {kOutDot, 20, 239, 14, 20},     {kOutText, 38, 239, 402, 60},
-        {kLabel + 2, 20, 311, 400, 20}, {kBuffer, 20, 335, 260, 200},   {kLabel + 3, 20, 371, 420, 40},
+        {kLabel, 20, 16, 400, 20},      {kInput, 20, 40, 420, 300},     {kLabel + 4, 20, 80, 40, 20},
+        {kGain, 60, 76, 316, 30},       {kGainText, 380, 80, 60, 20},   {kInMeter, 20, 114, 420, 8},
+        {kInDot, 20, 130, 14, 20},      {kInText, 38, 130, 402, 40},
+        {kLabel + 1, 20, 186, 400, 20}, {kOutput, 20, 210, 420, 300},   {kOutMeterL, 20, 248, 420, 8},
+        {kOutMeterR, 20, 259, 420, 8},  {kOutDot, 20, 275, 14, 20},     {kOutText, 38, 275, 402, 60},
+        {kLabel + 2, 20, 347, 400, 20}, {kBuffer, 20, 371, 260, 200},   {kLabel + 3, 20, 407, 420, 40},
     };
     for (const Place& p : places) {
         SetWindowPos(item(p.id), nullptr, px(p.x), px(p.y), px(p.w), px(p.h), SWP_NOZORDER | SWP_NOACTIVATE);
         const bool heading = p.id >= kLabel && p.id < kLabel + 3;
         SendMessageW(item(p.id), WM_SETFONT, reinterpret_cast<WPARAM>(heading ? g_bold : g_font), TRUE);
     }
+}
+
+void showGain() {
+    setText(kGainText, (g_cfg.gain > 0 ? L"+" : L"") + std::to_wstring(g_cfg.gain) + L" dB");
 }
 
 void create(HWND w) {
@@ -321,6 +337,9 @@ void create(HWND w) {
     constexpr DWORD combo = CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL;
     add(L"STATIC", L"Sample from", kLabel, SS_NOPREFIX);
     add(L"COMBOBOX", L"", kInput, combo);
+    add(L"STATIC", L"Gain", kLabel + 4, SS_NOPREFIX);
+    add(TRACKBAR_CLASSW, L"Gain", kGain, TBS_HORZ | TBS_BOTTOM | WS_TABSTOP);
+    add(L"STATIC", L"", kGainText, SS_NOPREFIX | SS_RIGHT);
     add(kMeterClass, L"Input level", kInMeter, 0);
     add(L"STATIC", L"\x25CF", kInDot, SS_NOPREFIX);
     add(L"STATIC", L"", kInText, SS_NOPREFIX);
@@ -333,6 +352,13 @@ void create(HWND w) {
     add(L"STATIC", L"Buffer size", kLabel + 2, SS_NOPREFIX);
     add(L"COMBOBOX", L"", kBuffer, combo);
     add(L"STATIC", L"If you hear crackling, choose a larger buffer. Larger buffers make the pads respond a little later.", kLabel + 3, SS_NOPREFIX);
+    const HWND gain = item(kGain);
+    SendMessageW(gain, TBM_SETRANGEMIN, FALSE, kMinGain);
+    SendMessageW(gain, TBM_SETRANGEMAX, FALSE, kMaxGain);
+    SendMessageW(gain, TBM_SETPAGESIZE, 0, 6);
+    SendMessageW(gain, TBM_SETTIC, 0, 0);
+    SendMessageW(gain, TBM_SETPOS, TRUE, g_cfg.gain);
+    showGain();
     int pick = -1;
     for (int i = 0; i < int(ARRAYSIZE(kSizes)); ++i) {
         ComboBox_AddString(item(kBuffer), kSizeText[i]);
@@ -379,6 +405,16 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 refreshLists();
             }
             return 0;
+        case WM_HSCROLL:
+            if (reinterpret_cast<HWND>(lp) == item(kGain)) {
+                const int gain = int(SendMessageW(item(kGain), TBM_GETPOS, 0, 0));
+                if (gain == g_cfg.gain) return 0;
+                g_cfg.gain = gain;
+                g_clipAt = 0;
+                g_saveFailed = !saveConfig(g_cfg);
+                showGain();
+            }
+            return 0;
         case WM_COMMAND:
             if (HIWORD(wp) == CBN_SELCHANGE) choose(LOWORD(wp));
             return 0;
@@ -406,8 +442,8 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     // The installer looks for this name to know the window is open.
-    CreateMutexW(nullptr, FALSE, L"SampleTapSettingsOpen");
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+    CreateMutexW(nullptr, FALSE, testing() ? L"SampleTapSettingsTest" : L"SampleTapSettingsOpen");
+    if (!testing() && GetLastError() == ERROR_ALREADY_EXISTS) {
         if (const HWND other = FindWindowW(kClass, nullptr)) {
             ShowWindow(other, SW_RESTORE);
             SetForegroundWindow(other);
@@ -415,14 +451,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         return 0;
     }
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
-    CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&g_enum));
+    const INITCOMMONCONTROLSEX bars{sizeof bars, ICC_BAR_CLASSES};
+    InitCommonControlsEx(&bars);
     g_cfg = loadConfig();
 
     WNDCLASSEXW c{};
     c.cbSize = sizeof c;
     c.hInstance = inst;
     c.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    c.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    c.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
     c.hbrBackground = static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
     c.lpfnWndProc = meterProc;
     c.lpszClassName = kMeterClass;
@@ -433,14 +470,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
 
     g_dpi = int(GetDpiForSystem());
     constexpr DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-    RECT r{0, 0, px(460), px(424)};
+    RECT r{0, 0, px(460), px(460)};
     AdjustWindowRectExForDpi(&r, style, FALSE, 0, UINT(g_dpi));
     const HWND w = CreateWindowExW(0, kClass, L"SampleTap", style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, nullptr);
     if (!w) return 1;
     // The window may have opened on a monitor with a different scale.
     if (const int dpi = int(GetDpiForWindow(w)); dpi != g_dpi) {
         g_dpi = dpi;
-        r = {0, 0, px(460), px(424)};
+        r = {0, 0, px(460), px(460)};
         AdjustWindowRectExForDpi(&r, style, FALSE, 0, UINT(dpi));
         SetWindowPos(w, nullptr, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER);
         layout();

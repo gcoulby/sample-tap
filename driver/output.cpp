@@ -22,6 +22,9 @@ Output::~Output() { close(); }
 
 HRESULT Output::find(const std::wstring& wantedId) {
     close();
+    device_.Reset();
+    id.clear();
+    name.clear();
     ComPtr<IMMDeviceEnumerator> en;
     HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en));
     if (FAILED(hr)) return hr;
@@ -106,7 +109,19 @@ HRESULT Output::open(unsigned rate, unsigned hostFrames) {
     return S_OK;
 }
 
+HRESULT Output::openSilent(unsigned rate, unsigned hostFrames) {
+    close();
+    event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!event_) return HRESULT_FROM_WIN32(GetLastError());
+    silent = true;
+    lowLatency = false;
+    period = rate / 100;
+    target = bufferFrames = period + (std::max)(period / 2, UINT32(hostFrames));
+    return S_OK;
+}
+
 void Output::close() {
+    silent = false;
     if (client_) client_->Stop();
     render_.Reset();
     client_.Reset();

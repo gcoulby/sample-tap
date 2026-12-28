@@ -2,6 +2,7 @@
 //   testhost tone    [rate] [frames] [seconds] [--no-ready] [--registered]
 //   testhost latency [rate] [frames] [seconds]
 //   testhost live    [rate] [frames] [seconds] obeys reset requests, like a real host
+// Set SAMPLETAP_TEST=x to use HKCU/Software/SampleTap.Test.x instead of the user's settings and meters.
 //   testhost record  [rate] [frames] [seconds]   checks a 440 Hz tone arriving at the inputs
 //   testhost source  <hz> <seconds> <output name part> [--child <exe>]   plays a tone (run a copy named after an app)
 //            --app <exe> captures that app without touching the saved settings
@@ -392,7 +393,9 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (mode == "live") {
-        const HANDLE m = OpenFileMappingW(FILE_MAP_READ, FALSE, kStatusName);
+        g_record = true;  // plays silence
+        g_check.k = 2 * cos(2 * 3.14159265358979 * 440 / g_rate);
+        const HANDLE m = OpenFileMappingW(FILE_MAP_READ, FALSE, statusName());
         const auto* st = m ? static_cast<const Status*>(MapViewOfFile(m, FILE_MAP_READ, 0, 0, sizeof(Status))) : nullptr;
         if (!st) return printf("no status memory\n"), 1;
         int handled = -1;
@@ -405,7 +408,14 @@ int main(int argc, char** argv) {
                 ASIOInt32 lo = 0, hi = 0, step = 0;
                 g_drv->getBufferSize(&lo, &hi, &g_frames, &step);
                 if (!create() || g_drv->start() != ASE_OK) return printf("restart failed\n"), 1;
-                printf("open #%d: %d frames, %ls, fell back %u, latency %u\n", handled, g_frames, st->outputName, st->fellBack.load(), st->latencyFrames.load());
+                printf("%6.1f s open #%d: %d frames, \"%ls\", output state %u, latency %u\n", secs - (end - qpcMs()) / 1000, handled, g_frames, st->outputName, st->fellBack.load(), st->latencyFrames.load());
+            }
+            static double shown = 0;
+            if (qpcMs() - shown > 1000) {
+                shown = qpcMs();
+                SampleTapStats s{};
+                g_drv->future(kSampleTapStats, &s);
+                printf("%6.1f s   blocks %llu, output state %u, input peak %.4f, clicks %llu, input gaps %llu\n", secs - (end - qpcMs()) / 1000, s.callbacks, st->fellBack.load(), st->inPeak[0].load(), g_check.clicks, s.inputGaps);
             }
             Sleep(20);
         }

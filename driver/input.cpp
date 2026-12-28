@@ -101,10 +101,11 @@ void Input::stop() {
 void Input::control() {
     const ComThread com;
     try {
-        ComPtr<IMMDeviceEnumerator> en;
         const HANDLE waits[] = {quit_, changed_};
         do {
-            if (!en && FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en)))) continue;
+            // A fresh one each time, so a restart of Windows' audio service can't strand us.
+            ComPtr<IMMDeviceEnumerator> en;
+            if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en)))) continue;
             Config cfg = loadConfig();
             if (!testApp.empty()) {
                 cfg.inputIsDevice = 0;

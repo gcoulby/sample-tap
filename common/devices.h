@@ -4,6 +4,7 @@
 #include <functiondiscoverykeys_devpkey.h>
 #include <wrl/client.h>
 #include <string>
+#include "config.h"
 
 // Used until an output has been chosen in the settings window.
 constexpr wchar_t kFirstChoice[] = L"Atlas Air";
@@ -41,9 +42,12 @@ template <class F> HRESULT forEachDevice(IMMDeviceEnumerator* en, EDataFlow flow
 inline HRESULT findOutput(IMMDeviceEnumerator* en, const std::wstring& id, Microsoft::WRL::ComPtr<IMMDevice>& out, bool& fellBack) {
     fellBack = false;
     out.Reset();
+    DWORD missing = 0;  // tests: 1 = the chosen device is unplugged, 2 = every device is
+    if (testing()) readConfigNumber(L"TestMissing", missing);
+    if (missing > 1) return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
     if (!id.empty()) {
         DWORD state = 0;
-        if (SUCCEEDED(en->GetDevice(id.c_str(), &out)) && SUCCEEDED(out->GetState(&state)) && state == DEVICE_STATE_ACTIVE) return S_OK;
+        if (!missing && SUCCEEDED(en->GetDevice(id.c_str(), &out)) && SUCCEEDED(out->GetState(&state)) && state == DEVICE_STATE_ACTIVE) return S_OK;
         out.Reset();
         fellBack = true;
     } else {

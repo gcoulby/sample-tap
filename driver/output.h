@@ -12,6 +12,8 @@ public:
     HRESULT find(const std::wstring& wantedId);
     // Opens the stream at `rate`. Frames below are all at `rate`.
     HRESULT open(unsigned rate, unsigned hostFrames);
+    // No usable device: keeps the same timing figures, plays nothing.
+    HRESULT openSilent(unsigned rate, unsigned hostFrames);
     void close();
     HRESULT prefillAndStart();
     void stop();
@@ -25,7 +27,7 @@ public:
     UINT32 headroom = 0;  // 0 = automatic
     bool lowLatency = false;
     std::wstring id, name;
-    bool fellBack = false;
+    bool fellBack = false, silent = false;
 
     Output() = default;
     ~Output();
