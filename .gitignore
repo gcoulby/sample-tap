@@ -1,0 +1,16 @@
+# Build output
+/build/
+
+# Steinberg ASIO SDK: don't redistribute it here.
+# Download it from https://www.steinberg.net/asiosdk and unpack to third_party/ASIOSDK
+/third_party/
+
+# Editor and OS files
+.vs/
+.vscode/
+*.user
+Thumbs.db
+desktop.ini
+
+# Claude Code personal settings
+.claude/settings.local.json

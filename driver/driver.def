@@ -1,0 +1,4 @@
+LIBRARY SampleTap
+EXPORTS
+    DllGetClassObject PRIVATE
+    DllCanUnloadNow PRIVATE
