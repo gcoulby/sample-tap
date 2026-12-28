@@ -1,8 +1,10 @@
 # SampleTap
 
-Sample one Windows app, such as a browser, straight into Maschine, while Maschine plays through your normal Windows output. No virtual cables, no config files, and the rest of your PC keeps its sound.
+SampleTap is an audio driver for Maschine standalone plus a small settings window. It exists because sampling in Maschine on an everyday Windows PC is far harder than it should be.
 
-SampleTap is an audio driver for Maschine standalone plus a small settings window.
+Maschine standalone accepts only one audio device. To sample from YouTube while still hearing Maschine on a wireless headset, chatting on Discord and using the PC as normal, that one device has to take sound from one place and send it to another. The options we tried or looked at, including virtual cables, software mixers and generic ASIO drivers, either added setup and upkeep, needed config files, muted other Windows audio or didn't do the job.
+
+SampleTap is meant to solve this with a single driver and a simple settings window. Maschine sees one device. Behind it, the driver plays to your chosen output without taking it over, and captures audio from one app only, such as Edge. The goal is to press record in Maschine and sample, with no cables to patch, no config files to edit and no Discord on the recording.
 
 ## Install
 
