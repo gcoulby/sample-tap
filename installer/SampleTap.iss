@@ -1,11 +1,13 @@
 ; Builds build\SampleTap-Setup.exe. Needs Inno Setup 6.
 ; Clsid must match driver/ids.h
 #define Clsid "{{7C1E5B0A-93D4-4E57-8A3B-5D2F6E90C4B1}"
+#include "..\common\version.h"
 [Setup]
 AppId=SampleTap
 AppName=SampleTap
-AppVersion=1.0.0
-VersionInfoVersion=1.0.0
+AppVersion={#VER_MAJOR}.{#VER_MINOR}.{#VER_PATCH}
+AppPublisherURL=https://github.com/gcoulby/sample-tap
+VersionInfoVersion={#VER_MAJOR}.{#VER_MINOR}.{#VER_PATCH}
 SetupIconFile=..\settings\SampleTap.ico
 ; We ask for Maschine to be closed ourselves; never close it with unsaved work.
 CloseApplications=no
@@ -34,6 +36,8 @@ Source: "..\build\SampleTapSettings.exe"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{autoprograms}\SampleTap"; Filename: "{app}\SampleTapSettings.exe"
 [Run]
 Filename: "{app}\SampleTapSettings.exe"; Description: "Open SampleTap settings"; Flags: postinstall nowait skipifsilent
+; Updates run silently from the settings window, so open it again afterwards.
+Filename: "{app}\SampleTapSettings.exe"; Flags: nowait skipifnotsilent runasoriginaluser
 [Registry]
 Root: HKLM64; Subkey: "Software\Classes\CLSID\{#Clsid}"; ValueType: string; ValueData: "SampleTap"; Flags: uninsdeletekey
 Root: HKLM64; Subkey: "Software\Classes\CLSID\{#Clsid}\InprocServer32"; ValueType: string; ValueData: "{app}\SampleTap.dll"

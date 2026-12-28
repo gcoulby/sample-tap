@@ -1,15 +1,18 @@
 #include <windows.h>
+#include "../common/version.h"
+#define TEXT2(x) #x
+#define TEXT1(x) TEXT2(x)
 1 ICON "SampleTap.ico"
 1 RT_MANIFEST "settings.manifest"
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 1,0,0,0
-PRODUCTVERSION 1,0,0,0
+FILEVERSION VER_MAJOR,VER_MINOR,VER_PATCH,0
+PRODUCTVERSION VER_MAJOR,VER_MINOR,VER_PATCH,0
 BEGIN
   BLOCK "StringFileInfo" BEGIN
     BLOCK "080904B0" BEGIN
       VALUE "FileDescription", "SampleTap settings"
       VALUE "ProductName", "SampleTap"
-      VALUE "FileVersion", "1.0.0"
+      VALUE "FileVersion", TEXT1(VER_MAJOR) "." TEXT1(VER_MINOR) "." TEXT1(VER_PATCH)
     END
   END
   BLOCK "VarFileInfo" BEGIN

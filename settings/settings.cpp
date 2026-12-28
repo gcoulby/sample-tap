@@ -2,13 +2,16 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <commctrl.h>
+#include <shellapi.h>
 #include <dwmapi.h>
 #include <uxtheme.h>
 #include <endpointvolume.h>
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 namespace Gdiplus {
 using std::max;
@@ -19,6 +22,7 @@ using std::min;
 #include "config.h"
 #include "devices.h"
 #include "status.h"
+#include "update.h"
 using Microsoft::WRL::ComPtr;
 using Gdiplus::Color, Gdiplus::Graphics, Gdiplus::GraphicsPath, Gdiplus::Pen, Gdiplus::PointF, Gdiplus::RectF, Gdiplus::SolidBrush,
     Gdiplus::SmoothingModeAntiAlias, Gdiplus::PixelOffsetModeHalf, Gdiplus::FlushIntentionSync;
@@ -26,8 +30,9 @@ using Gdiplus::Color, Gdiplus::Graphics, Gdiplus::GraphicsPath, Gdiplus::Pen, Gd
 namespace {
 constexpr wchar_t kClass[] = L"SampleTapSettings", kMeterClass[] = L"SampleTapMeter";
 enum Tone { kGrey, kGreen, kAmber };
-enum { kInput = 100, kOutput, kBuffer, kInMeter, kOutMeterL, kOutMeterR, kInDot, kInText, kOutDot, kOutText, kGain, kGainText, kLabel };
-enum { kFastTimer = 1, kSlowTimer };
+enum { kInput = 100, kOutput, kBuffer, kInMeter, kOutMeterL, kOutMeterR, kInDot, kInText, kOutDot, kOutText, kGain, kGainText, kFoot, kUpdate, kLabel };
+enum { kFastTimer = 1, kSlowTimer, kUpdateTimer };
+enum { kChecked = WM_APP, kDownloaded };
 
 struct Choice {
     bool isDevice;
@@ -54,16 +59,18 @@ const wchar_t* const kSizeText[] = {L"128 samples (lightest)", L"256 samples (re
 
 // Colours for the current Windows mode.
 struct Palette {
-    COLORREF back, card, cardEdge, text, muted, field, fieldHot, fieldEdge, hot, track, knob, good, warn, meterWarn, meterHot;
+    COLORREF back, card, cardEdge, text, muted, field, fieldHot, fieldEdge, hot, track, knob, good, warn, meterWarn, meterHot, onGood;
 };
 constexpr Palette kLight = {RGB(243, 243, 243), RGB(255, 255, 255), RGB(229, 229, 229), RGB(27, 27, 27),   RGB(96, 96, 96),
                             RGB(251, 251, 251), RGB(245, 245, 245), RGB(209, 209, 209), RGB(238, 238, 238), RGB(225, 225, 225),
-                            RGB(255, 255, 255), RGB(15, 123, 69),   RGB(157, 93, 0),    RGB(214, 146, 0),   RGB(196, 43, 28)};
+                            RGB(255, 255, 255), RGB(15, 123, 69),   RGB(157, 93, 0),    RGB(214, 146, 0),   RGB(196, 43, 28),
+                            RGB(255, 255, 255)};
 constexpr Palette kDark = {RGB(32, 32, 32),    RGB(43, 43, 43),    RGB(56, 56, 56),    RGB(255, 255, 255), RGB(197, 197, 197),
                            RGB(55, 55, 55),    RGB(62, 62, 62),    RGB(78, 78, 78),    RGB(69, 69, 69),    RGB(74, 74, 74),
-                           RGB(69, 69, 69),    RGB(76, 195, 138),  RGB(252, 185, 70),  RGB(240, 178, 50),  RGB(255, 110, 100)};
+                           RGB(69, 69, 69),    RGB(76, 195, 138),  RGB(252, 185, 70),  RGB(240, 178, 50),  RGB(255, 110, 100),
+                           RGB(16, 32, 24)};
 Palette g_pal = kLight;
-HBRUSH g_cardBrush, g_fieldBrush;
+HBRUSH g_cardBrush, g_fieldBrush, g_backBrush;
 HWND g_hover;
 
 int px(int v) { return MulDiv(v, g_dpi, 96); }
@@ -172,11 +179,11 @@ void fillRound(Graphics& g, float x, float y, float w, float h, float r, COLORRE
     fillRound(g, x, y, w, h, r, edge);
     fillRound(g, x + line, y + line, w - 2 * line, h - 2 * line, r - line, fill);
 }
-void drawText(HDC dc, const wchar_t* text, RECT r, COLORREF c) {
+void drawText(HDC dc, const wchar_t* text, RECT r, COLORREF c, UINT align = DT_LEFT) {
     const HGDIOBJ old = SelectObject(dc, g_font);
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, c);
-    DrawTextW(dc, text, -1, &r, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+    DrawTextW(dc, text, -1, &r, align | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
     SelectObject(dc, old);
 }
 LRESULT paintCombo(HWND w, bool focus) {
@@ -192,6 +199,17 @@ LRESULT paintCombo(HWND w, bool focus) {
         wchar_t text[512] = L"";
         GetWindowTextW(w, text, ARRAYSIZE(text));
         drawText(dc, text, {px(12), 0, r.right - px(34), r.bottom}, g_pal.text);
+    });
+}
+LRESULT paintButton(HWND w, bool focus) {
+    return paint(w, g_pal.back, [&](HDC dc, Graphics& g, const RECT& r) {
+        const bool on = IsWindowEnabled(w) != 0;
+        fillRound(g, 0, 0, float(r.right), float(r.bottom), float(px(5)), on ? g_pal.good : g_pal.track, focus ? g_pal.text : on ? g_pal.good : g_pal.track,
+                  focus ? float(px(2)) : 1.f);
+        g.Flush(FlushIntentionSync);
+        wchar_t text[64] = L"";
+        GetWindowTextW(w, text, ARRAYSIZE(text));
+        drawText(dc, text, r, on ? g_pal.onGood : g_pal.muted, DT_CENTER);
     });
 }
 LRESULT paintSlider(HWND w, bool focus) {
@@ -228,10 +246,12 @@ void applyTheme() {
     g_pal = dark ? kDark : kLight;
     if (contrast) {
         const COLORREF back = GetSysColor(COLOR_WINDOW), text = GetSysColor(COLOR_WINDOWTEXT), pick = GetSysColor(COLOR_HOTLIGHT);
-        g_pal = {back, back, text, text, text, back, back, text, back, back, back, pick, text, pick, pick};
+        g_pal = {back, back, text, text, text, back, back, text, back, back, back, pick, text, pick, pick, back};
     }
     if (g_cardBrush) DeleteObject(g_cardBrush);
     if (g_fieldBrush) DeleteObject(g_fieldBrush);
+    if (g_backBrush) DeleteObject(g_backBrush);
+    g_backBrush = CreateSolidBrush(g_pal.back);
     g_cardBrush = CreateSolidBrush(g_pal.card);
     g_fieldBrush = CreateSolidBrush(g_pal.field);
     // Windows versions without these simply keep the standard title bar.
@@ -454,7 +474,7 @@ LRESULT CALLBACK controlProc(HWND w, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR ki
         case WM_ERASEBKGND:
             return 1;
         case WM_PAINT:
-            return kind == kGain ? paintSlider(w, showFocus(w)) : paintCombo(w, showFocus(w));
+            return kind == kUpdate ? paintButton(w, showFocus(w)) : kind == kGain ? paintSlider(w, showFocus(w)) : paintCombo(w, showFocus(w));
         case WM_MOUSEMOVE:
             if (g_hover != w) {
                 g_hover = w;
@@ -474,7 +494,7 @@ LRESULT CALLBACK controlProc(HWND w, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR ki
     switch (msg) {
         case WM_MOUSELEAVE: case WM_SETFOCUS: case WM_KILLFOCUS: case WM_LBUTTONDOWN: case WM_LBUTTONUP:
         case WM_KEYDOWN: case WM_KEYUP: case WM_UPDATEUISTATE: case WM_MOUSEWHEEL: case WM_CAPTURECHANGED:
-        case CB_SETCURSEL: case CB_SHOWDROPDOWN: case TBM_SETPOS:
+        case CB_SETCURSEL: case CB_SHOWDROPDOWN: case TBM_SETPOS: case WM_ENABLE: case WM_SETTEXT:
             InvalidateRect(w, nullptr, FALSE);
     }
     return r;
@@ -482,7 +502,7 @@ LRESULT CALLBACK controlProc(HWND w, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR ki
 
 // One entry in an open list. The closed box is painted by paintCombo.
 void drawListItem(const DRAWITEMSTRUCT& d) {
-    if (d.itemState & ODS_COMBOBOXEDIT) {
+    if (d.CtlType == ODT_BUTTON || (d.itemState & ODS_COMBOBOXEDIT)) {
         InvalidateRect(d.hwndItem, nullptr, FALSE);
         return;
     }
@@ -513,7 +533,7 @@ void drawListItem(const DRAWITEMSTRUCT& d) {
     DeleteDC(mem);
 }
 
-constexpr int kWidth = 480, kHeight = 552;
+constexpr int kWidth = 480, kHeight = 592;
 struct Card { int y, h; };
 constexpr Card kCards[] = {{4, 200}, {216, 176}, {404, 132}};
 
@@ -541,10 +561,11 @@ void layout() {
         {kLabel + 1, 32, b + 14, 400, 22},  {kOutput, 32, b + 44, 416, 320},     {kOutMeterL, 32, b + 92, 416, 6},
         {kOutMeterR, 32, b + 102, 416, 6},  {kOutDot, 32, b + 120, 14, 20},      {kOutText, 50, b + 120, 398, 42},
         {kLabel + 2, 32, c + 14, 400, 22},  {kBuffer, 32, c + 44, 416, 220},     {kLabel + 3, 32, c + 84, 416, 38},
+        {kFoot, 20, c + 148, 310, 20},      {kUpdate, 344, c + 142, 120, 32},
     };
     for (const Place& p : places) {
         const HWND h = item(p.id);
-        const bool heading = p.id >= kLabel && p.id < kLabel + 3, hint = p.id == kLabel + 3;
+        const bool heading = p.id >= kLabel && p.id < kLabel + 3, hint = p.id == kLabel + 3 || p.id == kFoot;
         SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(heading ? g_bold : hint ? g_small : g_font), TRUE);
         if (p.id == kInput || p.id == kOutput || p.id == kBuffer) {
             SendMessageW(h, CB_SETITEMHEIGHT, WPARAM(-1), px(26));
@@ -562,6 +583,58 @@ void paintWindow(HWND w) {
             fillRound(g, float(px(16)), float(px(c.y)), float(px(kWidth - 32)), float(px(c.h)), float(px(8)), g_pal.card, g_pal.cardEdge);
         }
     });
+}
+
+// Updates. The slow parts run on their own thread and report back with a message.
+Version g_latest;
+
+void showFoot(const std::wstring& text, bool offer) {
+    setText(kFoot, text);
+    ShowWindow(item(kUpdate), offer ? SW_SHOWNA : SW_HIDE);
+    EnableWindow(item(kUpdate), offer);
+}
+void checkForUpdate() {
+    std::thread([w = g_wnd] {
+        Version v;
+        const bool reached = latestVersion(v);
+        // Version parts fit in 10 bits each, so the result travels in the message itself.
+        PostMessageW(w, kChecked, reached, LPARAM(v.major << 20 | (v.minor & 1023) << 10 | (v.patch & 1023)));
+    }).detach();
+}
+void checked(bool reached, LPARAM packed) {
+    const Version v{unsigned(packed) >> 20, unsigned(packed) >> 10 & 1023, unsigned(packed) & 1023}, mine = thisVersion();
+    if (IsWindowVisible(item(kUpdate))) return;  // already offered
+    if (reached && v > mine) {
+        g_latest = v;
+        showFoot(L"Version " + v.text() + L" is available.", true);
+    } else {
+        showFoot(L"Version " + mine.text() + (reached ? L". Up to date." : L". Couldn't check for updates."), false);
+    }
+}
+void startUpdate() {
+    EnableWindow(item(kUpdate), FALSE);
+    setText(kFoot, L"Downloading version " + g_latest.text() + L"...");
+    std::thread([w = g_wnd, v = g_latest] {
+        std::wstring file;
+        try {
+            file = downloadInstaller(v);
+        } catch (...) {
+        }
+        PostMessageW(w, kDownloaded, 0, reinterpret_cast<LPARAM>(new std::wstring(std::move(file))));
+    }).detach();
+}
+void downloaded(const std::wstring& file) {
+    if (file.empty()) return showFoot(L"The download failed. Try again later.", true);
+    if (testing()) return showFoot(file, true);
+    SHELLEXECUTEINFOW run{};
+    run.cbSize = sizeof run;
+    run.fMask = SEE_MASK_NOASYNC;
+    run.hwnd = g_wnd;
+    run.lpFile = file.c_str();
+    run.lpParameters = L"/SILENT";  // progress only; it reopens this window when done
+    run.nShow = SW_SHOWNORMAL;
+    if (ShellExecuteExW(&run)) DestroyWindow(g_wnd);  // its files can't be replaced while it runs
+    else showFoot(L"Version " + g_latest.text() + L" wasn't installed.", true);
 }
 
 void showGain() {
@@ -598,6 +671,10 @@ void create(HWND w) {
     SendMessageW(gain, TBM_SETTIC, 0, 0);
     SendMessageW(gain, TBM_SETPOS, TRUE, g_cfg.gain);
     showGain();
+    add(L"STATIC", (L"Version " + thisVersion().text()).c_str(), kFoot, SS_NOPREFIX);
+    add(L"BUTTON", L"Update", kUpdate, BS_OWNERDRAW | WS_TABSTOP);
+    ShowWindow(item(kUpdate), SW_HIDE);
+    SetWindowSubclass(item(kUpdate), controlProc, kUpdate, 0);
     int pick = -1;
     for (int i = 0; i < int(ARRAYSIZE(kSizes)); ++i) {
         ComboBox_AddString(item(kBuffer), kSizeText[i]);
@@ -611,6 +688,8 @@ void create(HWND w) {
     refreshStatus();
     SetTimer(w, kFastTimer, 33, nullptr);
     SetTimer(w, kSlowTimer, 1500, nullptr);
+    SetTimer(w, kUpdateTimer, 6 * 60 * 60 * 1000, nullptr);
+    checkForUpdate();
 }
 
 void choose(int id) {
@@ -642,6 +721,8 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == kFastTimer) {
                 refreshMeters();
                 refreshStatus();
+            } else if (wp == kUpdateTimer) {
+                checkForUpdate();
             } else {
                 refreshLists();
             }
@@ -657,15 +738,24 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         case WM_COMMAND:
-            if (HIWORD(wp) == CBN_SELCHANGE) choose(LOWORD(wp));
+            if (LOWORD(wp) == kUpdate && HIWORD(wp) == BN_CLICKED) startUpdate();
+            else if (HIWORD(wp) == CBN_SELCHANGE) choose(LOWORD(wp));
             return 0;
+        case kChecked:
+            checked(wp != 0, lp);
+            return 0;
+        case kDownloaded: {
+            const std::unique_ptr<std::wstring> file(reinterpret_cast<std::wstring*>(lp));
+            downloaded(*file);
+            return 0;
+        }
         case WM_CTLCOLORSTATIC: {
             const int id = GetDlgCtrlID(reinterpret_cast<HWND>(lp));
             const HDC dc = reinterpret_cast<HDC>(wp);
             const auto shade = [](Tone t) { return t == kGreen ? g_pal.good : t == kAmber ? g_pal.warn : g_pal.muted; };
-            SetTextColor(dc, id == kInDot ? shade(g_inColour) : id == kOutDot ? shade(g_outColour) : id == kLabel + 3 ? g_pal.muted : g_pal.text);
-            SetBkColor(dc, g_pal.card);
-            return reinterpret_cast<LRESULT>(g_cardBrush);
+            SetTextColor(dc, id == kInDot ? shade(g_inColour) : id == kOutDot ? shade(g_outColour) : id == kLabel + 3 || id == kFoot ? g_pal.muted : g_pal.text);
+            SetBkColor(dc, id == kFoot ? g_pal.back : g_pal.card);
+            return reinterpret_cast<LRESULT>(id == kFoot ? g_backBrush : g_cardBrush);
         }
         case WM_CTLCOLORLISTBOX:
             return reinterpret_cast<LRESULT>(g_fieldBrush);

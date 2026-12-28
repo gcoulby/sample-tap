@@ -1,8 +1,7 @@
 # Build output
 /build/
 
-# Steinberg ASIO SDK: don't redistribute it here.
-# Download it from https://www.steinberg.net/asiosdk and unpack to third_party/ASIOSDK
+# Full Steinberg SDK download. The three headers we need are in asiosdk/, under GPLv3.
 /third_party/
 
 # Editor and OS files

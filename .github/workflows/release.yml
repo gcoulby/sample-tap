@@ -1,0 +1,40 @@
+# Builds every push to main. If common/version.h holds a version that hasn't been
+# released yet, also publishes it. To release: change the version and push.
+name: Build and release
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: release
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        shell: cmd
+        run: .\build.cmd
+      - name: Check the driver loads, starts and stops
+        shell: cmd
+        env:
+          SAMPLETAP_TEST: ci
+        run: build\testhost.exe cycle
+      - name: Build the installer
+        run: |
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp installer\SampleTap.iss
+      - uses: actions/upload-artifact@v7
+        with:
+          name: SampleTap-Setup
+          path: build/SampleTap-Setup.exe
+      - name: Publish if this version is new
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $n = (Get-Content common\version.h) -replace '\D+', ''
+          $tag = 'v' + ($n -join '.')
+          $released = gh release list --limit 1000 --json tagName --jq '.[].tagName'
+          if ($LASTEXITCODE) { exit 1 }
+          if ($released -contains $tag) { "$tag is already released."; exit 0 }
+          gh release create $tag build\SampleTap-Setup.exe --target $env:GITHUB_SHA --title "SampleTap $($tag.Substring(1))" --generate-notes
