@@ -54,9 +54,14 @@ std::wstring lower(std::wstring s) {
 
 // Apps that must never be offered: voice chat, the sampler itself, and mixers that carry everyone's sound.
 bool blocked(const std::wstring& exe) {
-    for (const wchar_t* p : {L"discord", L"maschine", L"steelseries", L"sampletap", L"audiodg", L"voicemeeter"})
+    for (const wchar_t* p : {L"discord", L"maschine", L"steelseries", L"sampletap", L"audiodg", L"voicemeeter", L"testhost"})
         if (exe.rfind(p, 0) == 0) return true;
     return false;
+}
+
+// "SteelSeries Sonar - Media (SteelSeries Sonar Virtual Audio Device)" is too long to read.
+std::wstring shortName(const std::wstring& s) {
+    return s.rfind(L"SteelSeries Sonar - ", 0) == 0 ? s.substr(0, s.find(L" (")) : s;
 }
 
 std::wstring processPath(DWORD pid) {
@@ -126,8 +131,9 @@ void refreshLists() {
     g_inMeters.clear();
     g_appHasAudio = false;
     forEachDevice(g_enum.Get(), eRender, [&](IMMDevice* d) {
-        const std::wstring name = deviceName(d);
-        outputs.push_back({true, deviceId(d), name, name});
+        const std::wstring name = shortName(deviceName(d));
+        // Playing into Sonar's microphone channel would send Maschine to Discord.
+        if (name != L"SteelSeries Sonar - Microphone") outputs.push_back({true, deviceId(d), name, name});
         ComPtr<IAudioSessionManager2> mgr;
         ComPtr<IAudioSessionEnumerator> sessions;
         int n = 0;
@@ -162,7 +168,7 @@ void refreshLists() {
     std::stable_sort(inputs.begin(), inputs.end(), [](const Choice& a, const Choice& b) { return (a.id == L"msedge.exe") > (b.id == L"msedge.exe"); });
     bool inputThere = false;
     forEachDevice(g_enum.Get(), eCapture, [&](IMMDevice* d) {
-        const std::wstring name = deviceName(d), id = deviceId(d);
+        const std::wstring name = shortName(deviceName(d)), id = deviceId(d);
         inputThere |= id == g_cfg.inputId;
         inputs.push_back({true, id, name, L"Recording device: " + name});
         return true;
@@ -235,7 +241,7 @@ void refreshStatus() {
         const unsigned drops = g_status->dropouts;
         if (drops > g_drops) g_dropAt = now;
         g_drops = drops;
-        const std::wstring playing = g_status->outputName;
+        const std::wstring playing = shortName(g_status->outputName);
         const bool pending = g_status->frames != g_cfg.frames || (!g_cfg.outputId.empty() && !g_status->fellBack && g_cfg.outputId != g_status->outputId);
         if (pending) {
             if (now - g_changedAt < 3000) {
