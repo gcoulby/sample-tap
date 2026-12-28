@@ -4,8 +4,8 @@
 [Setup]
 AppId=SampleTap
 AppName=SampleTap
-AppVersion=0.4.0
-VersionInfoVersion=0.4.0
+AppVersion=1.0.0
+VersionInfoVersion=1.0.0
 SetupIconFile=..\settings\SampleTap.ico
 ; We ask for Maschine to be closed ourselves; never close it with unsaved work.
 CloseApplications=no
@@ -25,7 +25,8 @@ OutputBaseFilename=SampleTap-Setup
 UninstallDisplayName=SampleTap
 Compression=lzma2
 SolidCompression=yes
-WizardStyle=modern
+; Follows the Windows light/dark setting too.
+WizardStyle=modern dynamic
 [Files]
 Source: "..\build\SampleTap.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\build\SampleTapSettings.exe"; DestDir: "{app}"; Flags: ignoreversion

@@ -2,22 +2,30 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <commctrl.h>
+#include <dwmapi.h>
+#include <uxtheme.h>
 #include <endpointvolume.h>
 #include <algorithm>
 #include <cmath>
 #include <map>
 #include <string>
 #include <vector>
+namespace Gdiplus {
+using std::max;
+using std::min;
+}
+#include <gdiplus.h>
 #include "apps.h"
 #include "config.h"
 #include "devices.h"
 #include "status.h"
 using Microsoft::WRL::ComPtr;
+using Gdiplus::Color, Gdiplus::Graphics, Gdiplus::GraphicsPath, Gdiplus::Pen, Gdiplus::PointF, Gdiplus::RectF, Gdiplus::SolidBrush,
+    Gdiplus::SmoothingModeAntiAlias, Gdiplus::PixelOffsetModeHalf, Gdiplus::FlushIntentionSync;
 
 namespace {
 constexpr wchar_t kClass[] = L"SampleTapSettings", kMeterClass[] = L"SampleTapMeter";
-constexpr COLORREF kText = RGB(32, 32, 32), kMuted = RGB(96, 96, 96), kGreen = RGB(16, 124, 65),
-                   kAmber = RGB(176, 90, 0), kGrey = RGB(140, 140, 140);
+enum Tone { kGrey, kGreen, kAmber };
 enum { kInput = 100, kOutput, kBuffer, kInMeter, kOutMeterL, kOutMeterR, kInDot, kInText, kOutDot, kOutText, kGain, kGainText, kLabel };
 enum { kFastTimer = 1, kSlowTimer };
 
@@ -28,7 +36,7 @@ struct Choice {
 };
 
 HWND g_wnd;
-HFONT g_font, g_bold;
+HFONT g_font, g_bold, g_small;
 int g_dpi = 96;
 Config g_cfg;
 ComPtr<IMMDeviceEnumerator> g_enum;
@@ -38,11 +46,25 @@ std::map<std::wstring, std::wstring> g_descriptions;  // by exe path
 bool g_appRunning, g_appHasAudio, g_saveFailed;
 ULONGLONG g_lastSound, g_changedAt, g_dropAt, g_clipAt;
 unsigned g_drops;
-COLORREF g_inColour = kGrey, g_outColour = kGrey;
+Tone g_inColour = kGrey, g_outColour = kGrey;
 HANDLE g_map;
 const Status* g_status;
 const DWORD kSizes[] = {128, 256, 512, 1024};
 const wchar_t* const kSizeText[] = {L"128 samples (lightest)", L"256 samples (recommended)", L"512 samples (safer)", L"1024 samples (safest, slower)"};
+
+// Colours for the current Windows mode.
+struct Palette {
+    COLORREF back, card, cardEdge, text, muted, field, fieldHot, fieldEdge, hot, track, knob, good, warn, meterWarn, meterHot;
+};
+constexpr Palette kLight = {RGB(243, 243, 243), RGB(255, 255, 255), RGB(229, 229, 229), RGB(27, 27, 27),   RGB(96, 96, 96),
+                            RGB(251, 251, 251), RGB(245, 245, 245), RGB(209, 209, 209), RGB(238, 238, 238), RGB(225, 225, 225),
+                            RGB(255, 255, 255), RGB(15, 123, 69),   RGB(157, 93, 0),    RGB(214, 146, 0),   RGB(196, 43, 28)};
+constexpr Palette kDark = {RGB(32, 32, 32),    RGB(43, 43, 43),    RGB(56, 56, 56),    RGB(255, 255, 255), RGB(197, 197, 197),
+                           RGB(55, 55, 55),    RGB(62, 62, 62),    RGB(78, 78, 78),    RGB(69, 69, 69),    RGB(74, 74, 74),
+                           RGB(69, 69, 69),    RGB(76, 195, 138),  RGB(252, 185, 70),  RGB(240, 178, 50),  RGB(255, 110, 100)};
+Palette g_pal = kLight;
+HBRUSH g_cardBrush, g_fieldBrush;
+HWND g_hover;
 
 int px(int v) { return MulDiv(v, g_dpi, 96); }
 HWND item(int id) { return GetDlgItem(g_wnd, id); }
@@ -106,6 +128,129 @@ void fill(int id, std::vector<Choice>& current, std::vector<Choice> next, const 
     if (ComboBox_GetCurSel(box) != want) ComboBox_SetCurSel(box, want);
 }
 
+Color colour(COLORREF c) { return Color(GetRValue(c), GetGValue(c), GetBValue(c)); }
+
+// Paints through an off-screen bitmap, so nothing flickers.
+template <class F> LRESULT paint(HWND w, COLORREF back, F draw) {
+    PAINTSTRUCT ps;
+    const HDC dc = BeginPaint(w, &ps);
+    RECT r;
+    GetClientRect(w, &r);
+    const HDC mem = CreateCompatibleDC(dc);
+    const HBITMAP bmp = CreateCompatibleBitmap(dc, r.right, r.bottom);
+    const HGDIOBJ old = SelectObject(mem, bmp);
+    SetDCBrushColor(mem, back);
+    FillRect(mem, &r, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    {
+        Graphics g(mem);
+        g.SetSmoothingMode(SmoothingModeAntiAlias);
+        g.SetPixelOffsetMode(PixelOffsetModeHalf);
+        draw(mem, g, r);
+    }
+    BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    EndPaint(w, &ps);
+    return 0;
+}
+void roundRect(GraphicsPath& p, float x, float y, float w, float h, float r) {
+    const float d = (std::min)(2 * r, (std::min)(w, h));
+    p.AddArc(x, y, d, d, 180, 90);
+    p.AddArc(x + w - d, y, d, d, 270, 90);
+    p.AddArc(x + w - d, y + h - d, d, d, 0, 90);
+    p.AddArc(x, y + h - d, d, d, 90, 90);
+    p.CloseFigure();
+}
+void fillRound(Graphics& g, float x, float y, float w, float h, float r, COLORREF fill) {
+    GraphicsPath p;
+    roundRect(p, x, y, w, h, r);
+    SolidBrush b(colour(fill));
+    g.FillPath(&b, &p);
+}
+void fillRound(Graphics& g, float x, float y, float w, float h, float r, COLORREF fill, COLORREF edge, float line = 1) {
+    fillRound(g, x, y, w, h, r, edge);
+    fillRound(g, x + line, y + line, w - 2 * line, h - 2 * line, r - line, fill);
+}
+void drawText(HDC dc, const wchar_t* text, RECT r, COLORREF c) {
+    const HGDIOBJ old = SelectObject(dc, g_font);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, c);
+    DrawTextW(dc, text, -1, &r, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+    SelectObject(dc, old);
+}
+LRESULT paintCombo(HWND w, bool focus) {
+    return paint(w, g_pal.card, [&](HDC dc, Graphics& g, const RECT& r) {
+        const bool hot = g_hover == w || ComboBox_GetDroppedState(w);
+        fillRound(g, 0, 0, float(r.right), float(r.bottom), float(px(5)), hot ? g_pal.fieldHot : g_pal.field,
+                  focus ? g_pal.good : g_pal.fieldEdge, focus ? float(px(2)) : 1.f);
+        const float x = float(r.right - px(20)), y = r.bottom / 2.f, s = float(px(4));
+        Pen pen(colour(g_pal.muted), px(3) / 2.f);
+        const PointF chevron[] = {{x - s, y - s / 2}, {x, y + s / 2}, {x + s, y - s / 2}};
+        g.DrawLines(&pen, chevron, 3);
+        g.Flush(FlushIntentionSync);
+        wchar_t text[512] = L"";
+        GetWindowTextW(w, text, ARRAYSIZE(text));
+        drawText(dc, text, {px(12), 0, r.right - px(34), r.bottom}, g_pal.text);
+    });
+}
+LRESULT paintSlider(HWND w, bool focus) {
+    return paint(w, g_pal.card, [&](HDC, Graphics& g, const RECT& r) {
+        RECT thumb{}, groove{};
+        SendMessageW(w, TBM_GETTHUMBRECT, 0, reinterpret_cast<LPARAM>(&thumb));
+        SendMessageW(w, TBM_GETCHANNELRECT, 0, reinterpret_cast<LPARAM>(&groove));
+        const float x = (thumb.left + thumb.right) / 2.f, y = r.bottom / 2.f, t = float(px(4)), big = float(px(20));
+        const float half = (thumb.right - thumb.left) / 2.f, from = groove.left + half, to = groove.right - half;
+        fillRound(g, float(groove.left), y - t / 2, float(groove.right - groove.left), t, t / 2, g_pal.track);
+        fillRound(g, float(groove.left), y - t / 2, x - groove.left, t, t / 2, g_pal.good);
+        // Marks 0 dB: the sound unchanged.
+        SolidBrush mark(colour(g_pal.muted));
+        const float zero = from + (to - from) * -kMinGain / (kMaxGain - kMinGain);
+        g.FillRectangle(&mark, zero - px(1) / 2.f, y + px(8), float(px(1)), float(px(4)));
+        fillRound(g, x - big / 2, y - big / 2, big, big, big / 2, g_pal.knob, focus ? g_pal.text : g_pal.fieldEdge, focus ? float(px(2)) : 1.f);
+        const float dot = float(px(g_hover == w || GetCapture() == w ? 13 : 11));
+        fillRound(g, x - dot / 2, y - dot / 2, dot, dot, dot / 2, g_pal.good);
+    });
+}
+
+bool darkMode() {
+    DWORD light = 1, size = sizeof light;
+    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme",
+                 RRF_RT_REG_DWORD, nullptr, &light, &size);
+    if (testing()) readConfigNumber(L"TestLightTheme", light);
+    return !light;
+}
+void applyTheme() {
+    HIGHCONTRASTW hc{};
+    hc.cbSize = sizeof hc;
+    const bool contrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof hc, &hc, 0) && (hc.dwFlags & HCF_HIGHCONTRASTON);
+    const BOOL dark = !contrast && darkMode();
+    g_pal = dark ? kDark : kLight;
+    if (contrast) {
+        const COLORREF back = GetSysColor(COLOR_WINDOW), text = GetSysColor(COLOR_WINDOWTEXT), pick = GetSysColor(COLOR_HOTLIGHT);
+        g_pal = {back, back, text, text, text, back, back, text, back, back, back, pick, text, pick, pick};
+    }
+    if (g_cardBrush) DeleteObject(g_cardBrush);
+    if (g_fieldBrush) DeleteObject(g_fieldBrush);
+    g_cardBrush = CreateSolidBrush(g_pal.card);
+    g_fieldBrush = CreateSolidBrush(g_pal.field);
+    // Windows versions without these simply keep the standard title bar.
+    DwmSetWindowAttribute(g_wnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof dark);
+    const COLORREF caption = contrast ? DWMWA_COLOR_DEFAULT : g_pal.back, title = contrast ? DWMWA_COLOR_DEFAULT : g_pal.text;
+    DwmSetWindowAttribute(g_wnd, DWMWA_CAPTION_COLOR, &caption, sizeof caption);
+    DwmSetWindowAttribute(g_wnd, DWMWA_TEXT_COLOR, &title, sizeof title);
+    for (const int id : {kInput, kOutput, kBuffer}) {
+        COMBOBOXINFO info{};
+        info.cbSize = sizeof info;
+        if (!GetComboBoxInfo(item(id), &info)) continue;
+        SetWindowTheme(info.hwndList, dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);  // scroll bar
+        const DWM_WINDOW_CORNER_PREFERENCE corner = DWMWCP_ROUND;
+        DwmSetWindowAttribute(info.hwndList, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof corner);
+        DwmSetWindowAttribute(info.hwndList, DWMWA_BORDER_COLOR, &g_pal.fieldEdge, sizeof g_pal.fieldEdge);
+    }
+    RedrawWindow(g_wnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
+}
+
 void refreshLists() {
     // Windows' audio service may have restarted since last time.
     g_enum.Reset();
@@ -164,7 +309,7 @@ void setText(int id, const std::wstring& s) {
     GetWindowTextW(item(id), old, ARRAYSIZE(old));
     if (s != old) SetWindowTextW(item(id), s.c_str());
 }
-void setColour(int id, COLORREF& slot, COLORREF c) {
+void setColour(int id, Tone& slot, Tone c) {
     if (slot == c) return;
     slot = c;
     InvalidateRect(item(id), nullptr, TRUE);
@@ -183,36 +328,36 @@ void refreshStatus() {
     const ULONGLONG now = GetTickCount64();
     // Input
     std::wstring text;
-    COLORREF colour = kGreen;
+    Tone tone = kGreen;
     if (!g_appRunning) {
         text = g_cfg.inputName + (g_cfg.inputIsDevice ? L" isn't connected." : L" isn't running.");
-        colour = kAmber;
+        tone = kAmber;
     } else if (driverRunning() && g_status->inputState != 1) {
         // 1 is Input::Attached
         text = g_status->inputState == 2 ? g_cfg.inputName + L" can't be captured right now. Retrying..." : L"Waiting for " + g_cfg.inputName + L" to play something...";
-        colour = g_status->inputState == 2 ? kAmber : kGrey;
+        tone = g_status->inputState == 2 ? kAmber : kGrey;
     } else if (g_clipAt && now - g_clipAt < 3000) {
         text = L"Too loud, so recordings will distort. Turn the gain down.";
-        colour = kAmber;
+        tone = kAmber;
     } else if (g_cfg.inputIsDevice) {
         text = g_cfg.inputName + L" is connected.";
     } else if (g_lastSound && now - g_lastSound < 1500) {
         text = g_cfg.inputName + L" is playing." + (driverRunning() ? L" Press record in Maschine to sample it." : L"");
     } else {
         text = g_cfg.inputName + L" is open but silent.";
-        colour = kGrey;
+        tone = kGrey;
     }
     setText(kInText, text);
-    setColour(kInDot, g_inColour, colour);
+    setColour(kInDot, g_inColour, tone);
 
     // Output
-    colour = kGreen;
+    tone = kGreen;
     if (g_saveFailed) {
         text = L"Your change couldn't be saved. Close this window, open it again and retry.";
-        colour = kAmber;
+        tone = kAmber;
     } else if (!driverRunning()) {
         text = L"Maschine isn't using SampleTap right now. In Maschine, open Preferences > Audio and choose ASIO, then SampleTap.";
-        colour = kGrey;
+        tone = kGrey;
         g_drops = 0;
     } else {
         const unsigned drops = g_status->dropouts;
@@ -223,20 +368,20 @@ void refreshStatus() {
         if (pending) {
             if (now - g_changedAt < 3000) {
                 text = L"Applying your change...";
-                colour = kGrey;
+                tone = kGrey;
             } else {
                 text = L"Maschine hasn't picked up your change. Restart Maschine to apply it.";
-                colour = kAmber;
+                tone = kAmber;
             }
         } else if (g_status->fellBack == kOutputLost) {
             text = (g_cfg.outputName.empty() ? std::wstring(L"The output") : g_cfg.outputName) + L" isn't available, so Maschine is silent. Sound returns by itself when it's back.";
-            colour = kAmber;
+            tone = kAmber;
         } else if (g_status->fellBack) {
             text = g_cfg.outputName + L" isn't connected. Playing through " + playing + L" instead.";
-            colour = kAmber;
+            tone = kAmber;
         } else if (g_dropAt && now - g_dropAt < 10000) {
             text = L"Some sound dropped out. Try a larger buffer.";
-            colour = kAmber;
+            tone = kAmber;
         } else {
             const unsigned rate = (std::max)(1u, g_status->rate.load());
             text = L"Playing through " + playing + L". Delay is about " + std::to_wstring((g_status->latencyFrames * 1000 + rate / 2) / rate) +
@@ -244,7 +389,7 @@ void refreshStatus() {
         }
     }
     setText(kOutText, text);
-    setColour(kOutDot, g_outColour, colour);
+    setColour(kOutDot, g_outColour, tone);
 }
 
 void setMeter(int id, float peak) {
@@ -278,51 +423,145 @@ void refreshMeters() {
 LRESULT CALLBACK meterProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_ERASEBKGND) return 1;
     if (msg != WM_PAINT) return DefWindowProcW(w, msg, wp, lp);
-    PAINTSTRUCT ps;
-    const HDC dc = BeginPaint(w, &ps);
-    RECT r;
-    GetClientRect(w, &r);
-    const auto level = int(GetWindowLongPtrW(w, GWLP_USERDATA));
-    const auto part = [&](int from, int to, COLORREF c) {
-        RECT q = r;
-        q.left = MulDiv(r.right, from, 1000);
-        q.right = MulDiv(r.right, to, 1000);
-        SetDCBrushColor(dc, c);
-        if (q.right > q.left) FillRect(dc, &q, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
-    };
-    // Green to -12 dB, amber to -3 dB, then red.
-    part(0, (std::min)(level, 800), RGB(34, 150, 84));
-    if (level > 800) part(800, (std::min)(level, 950), RGB(214, 146, 0));
-    if (level > 950) part(950, level, RGB(200, 40, 40));
-    part(level, 1000, RGB(229, 229, 229));
-    EndPaint(w, &ps);
-    return 0;
+    return paint(w, g_pal.card, [&](HDC, Graphics& g, const RECT& r) {
+        const auto level = int(GetWindowLongPtrW(w, GWLP_USERDATA));
+        GraphicsPath bar;
+        roundRect(bar, 0, 0, float(r.right), float(r.bottom), r.bottom / 2.f);
+        SolidBrush track(colour(g_pal.track));
+        g.FillPath(&track, &bar);
+        // Green to -12 dB, amber to -3 dB, then red.
+        const auto part = [&](int from, int to, COLORREF c) {
+            if (level <= from) return;
+            SolidBrush b(colour(c));
+            GraphicsPath cut;
+            const float right = r.right * (std::min)(level, to) / 1000.f;
+            roundRect(cut, 0, 0, (std::max)(right, float(r.bottom)), float(r.bottom), r.bottom / 2.f);
+            g.SetClip(RectF(r.right * from / 1000.f, 0, float(r.right), float(r.bottom)));
+            g.FillPath(&b, &cut);
+            g.ResetClip();
+        };
+        part(0, 800, g_pal.good);
+        part(800, 950, g_pal.meterWarn);
+        part(950, 1000, g_pal.meterHot);
+    });
 }
+
+bool showFocus(HWND w) { return GetFocus() == w && !(SendMessageW(w, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS); }
+
+// The controls stay standard ones, so keyboard and screen readers work; only the look is ours.
+LRESULT CALLBACK controlProc(HWND w, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR kind, DWORD_PTR) {
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT:
+            return kind == kGain ? paintSlider(w, showFocus(w)) : paintCombo(w, showFocus(w));
+        case WM_MOUSEMOVE:
+            if (g_hover != w) {
+                g_hover = w;
+                TRACKMOUSEEVENT t{sizeof t, TME_LEAVE, w, 0};
+                TrackMouseEvent(&t);
+                InvalidateRect(w, nullptr, FALSE);
+            }
+            break;
+        case WM_MOUSELEAVE:
+            if (g_hover == w) g_hover = nullptr;
+            break;
+        case WM_NCDESTROY:
+            RemoveWindowSubclass(w, controlProc, kind);
+            break;
+    }
+    const LRESULT r = DefSubclassProc(w, msg, wp, lp);
+    switch (msg) {
+        case WM_MOUSELEAVE: case WM_SETFOCUS: case WM_KILLFOCUS: case WM_LBUTTONDOWN: case WM_LBUTTONUP:
+        case WM_KEYDOWN: case WM_KEYUP: case WM_UPDATEUISTATE: case WM_MOUSEWHEEL: case WM_CAPTURECHANGED:
+        case CB_SETCURSEL: case CB_SHOWDROPDOWN: case TBM_SETPOS:
+            InvalidateRect(w, nullptr, FALSE);
+    }
+    return r;
+}
+
+// One entry in an open list. The closed box is painted by paintCombo.
+void drawListItem(const DRAWITEMSTRUCT& d) {
+    if (d.itemState & ODS_COMBOBOXEDIT) {
+        InvalidateRect(d.hwndItem, nullptr, FALSE);
+        return;
+    }
+    const int w = d.rcItem.right - d.rcItem.left, h = d.rcItem.bottom - d.rcItem.top;
+    const HDC mem = CreateCompatibleDC(d.hDC);
+    const HBITMAP bmp = CreateCompatibleBitmap(d.hDC, w, h);
+    const HGDIOBJ old = SelectObject(mem, bmp);
+    RECT r{0, 0, w, h};
+    FillRect(mem, &r, g_fieldBrush);
+    if (int(d.itemID) >= 0) {
+        const bool chosen = ComboBox_GetCurSel(d.hwndItem) == int(d.itemID), hot = (d.itemState & ODS_SELECTED) != 0;
+        {
+            Graphics g(mem);
+            g.SetSmoothingMode(SmoothingModeAntiAlias);
+            if (hot) fillRound(g, float(px(4)), float(px(2)), float(w - px(8)), float(h - px(4)), float(px(4)), g_pal.hot);
+            if (chosen) fillRound(g, float(px(4)), h / 2.f - px(8), float(px(3)), float(px(16)), px(3) / 2.f, g_pal.good);
+        }
+        wchar_t text[512] = L"";
+        if (SendMessageW(d.hwndItem, CB_GETLBTEXTLEN, d.itemID, 0) < LRESULT(ARRAYSIZE(text)))
+            SendMessageW(d.hwndItem, CB_GETLBTEXT, d.itemID, reinterpret_cast<LPARAM>(text));
+        r.left = px(14);
+        r.right -= px(10);
+        drawText(mem, text, r, g_pal.text);
+    }
+    BitBlt(d.hDC, d.rcItem.left, d.rcItem.top, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+}
+
+constexpr int kWidth = 480, kHeight = 552;
+struct Card { int y, h; };
+constexpr Card kCards[] = {{4, 200}, {216, 176}, {404, 132}};
 
 void layout() {
     if (g_font) DeleteObject(g_font);
     if (g_bold) DeleteObject(g_bold);
-    LOGFONTW f{};
-    f.lfHeight = -px(14);
-    f.lfQuality = CLEARTYPE_QUALITY;
-    wcscpy_s(f.lfFaceName, L"Segoe UI");
-    g_font = CreateFontIndirectW(&f);
-    f.lfWeight = FW_SEMIBOLD;
-    g_bold = CreateFontIndirectW(&f);
+    if (g_small) DeleteObject(g_small);
+    const auto font = [](int size, int weight, const wchar_t* face) {
+        LOGFONTW f{};
+        f.lfHeight = -px(size);
+        f.lfWeight = weight;
+        f.lfQuality = CLEARTYPE_QUALITY;
+        wcscpy_s(f.lfFaceName, face);
+        return CreateFontIndirectW(&f);
+    };
+    g_font = font(14, FW_NORMAL, L"Segoe UI Variable Text");
+    g_bold = font(15, FW_SEMIBOLD, L"Segoe UI Variable Text Semibold");
+    g_small = font(13, FW_NORMAL, L"Segoe UI Variable Text");
     struct Place { int id, x, y, w, h; };
+    static constexpr int a = kCards[0].y, b = kCards[1].y, c = kCards[2].y;
     static constexpr Place places[] = {
-        {kLabel, 20, 16, 400, 20},      {kInput, 20, 40, 420, 300},     {kLabel + 4, 20, 80, 40, 20},
-        {kGain, 60, 76, 316, 30},       {kGainText, 380, 80, 60, 20},   {kInMeter, 20, 114, 420, 8},
-        {kInDot, 20, 130, 14, 20},      {kInText, 38, 130, 402, 40},
-        {kLabel + 1, 20, 186, 400, 20}, {kOutput, 20, 210, 420, 300},   {kOutMeterL, 20, 248, 420, 8},
-        {kOutMeterR, 20, 259, 420, 8},  {kOutDot, 20, 275, 14, 20},     {kOutText, 38, 275, 402, 60},
-        {kLabel + 2, 20, 347, 400, 20}, {kBuffer, 20, 371, 260, 200},   {kLabel + 3, 20, 407, 420, 40},
+        {kLabel, 32, a + 14, 400, 22},      {kInput, 32, a + 44, 416, 320},      {kLabel + 4, 32, a + 93, 40, 20},
+        {kGain, 72, a + 88, 312, 30},       {kGainText, 388, a + 93, 60, 20},    {kInMeter, 32, a + 128, 416, 6},
+        {kInDot, 32, a + 146, 14, 20},      {kInText, 50, a + 146, 398, 40},
+        {kLabel + 1, 32, b + 14, 400, 22},  {kOutput, 32, b + 44, 416, 320},     {kOutMeterL, 32, b + 92, 416, 6},
+        {kOutMeterR, 32, b + 102, 416, 6},  {kOutDot, 32, b + 120, 14, 20},      {kOutText, 50, b + 120, 398, 42},
+        {kLabel + 2, 32, c + 14, 400, 22},  {kBuffer, 32, c + 44, 416, 220},     {kLabel + 3, 32, c + 84, 416, 38},
     };
     for (const Place& p : places) {
-        SetWindowPos(item(p.id), nullptr, px(p.x), px(p.y), px(p.w), px(p.h), SWP_NOZORDER | SWP_NOACTIVATE);
-        const bool heading = p.id >= kLabel && p.id < kLabel + 3;
-        SendMessageW(item(p.id), WM_SETFONT, reinterpret_cast<WPARAM>(heading ? g_bold : g_font), TRUE);
+        const HWND h = item(p.id);
+        const bool heading = p.id >= kLabel && p.id < kLabel + 3, hint = p.id == kLabel + 3;
+        SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(heading ? g_bold : hint ? g_small : g_font), TRUE);
+        if (p.id == kInput || p.id == kOutput || p.id == kBuffer) {
+            SendMessageW(h, CB_SETITEMHEIGHT, WPARAM(-1), px(26));
+            SendMessageW(h, CB_SETITEMHEIGHT, 0, px(34));
+        }
+        if (p.id == kGain) SendMessageW(h, TBM_SETTHUMBLENGTH, px(20), 0);
+        SetWindowPos(h, nullptr, px(p.x), px(p.y), px(p.w), px(p.h), SWP_NOZORDER | SWP_NOACTIVATE);
     }
+    InvalidateRect(g_wnd, nullptr, TRUE);
+}
+
+void paintWindow(HWND w) {
+    paint(w, g_pal.back, [](HDC, Graphics& g, const RECT&) {
+        for (const Card& c : kCards) {
+            fillRound(g, float(px(16)), float(px(c.y)), float(px(kWidth - 32)), float(px(c.h)), float(px(8)), g_pal.card, g_pal.cardEdge);
+        }
+    });
 }
 
 void showGain() {
@@ -334,7 +573,7 @@ void create(HWND w) {
     const auto add = [&](const wchar_t* cls, const wchar_t* text, int id, DWORD style) {
         CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, 0, 0, 10, 10, w, reinterpret_cast<HMENU>(INT_PTR(id)), GetModuleHandleW(nullptr), nullptr);
     };
-    constexpr DWORD combo = CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL;
+    constexpr DWORD combo = CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_TABSTOP | WS_VSCROLL;
     add(L"STATIC", L"Sample from", kLabel, SS_NOPREFIX);
     add(L"COMBOBOX", L"", kInput, combo);
     add(L"STATIC", L"Gain", kLabel + 4, SS_NOPREFIX);
@@ -365,6 +604,8 @@ void create(HWND w) {
         if (kSizes[i] == g_cfg.frames) pick = i;
     }
     ComboBox_SetCurSel(item(kBuffer), pick);
+    for (const int id : {kInput, kOutput, kBuffer, kGain}) SetWindowSubclass(item(id), controlProc, UINT_PTR(id), 0);
+    applyTheme();
     layout();
     refreshLists();
     refreshStatus();
@@ -421,10 +662,26 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_CTLCOLORSTATIC: {
             const int id = GetDlgCtrlID(reinterpret_cast<HWND>(lp));
             const HDC dc = reinterpret_cast<HDC>(wp);
-            SetTextColor(dc, id == kInDot ? g_inColour : id == kOutDot ? g_outColour : id == kLabel + 3 ? kMuted : kText);
-            SetBkColor(dc, RGB(255, 255, 255));
-            return reinterpret_cast<LRESULT>(GetStockObject(WHITE_BRUSH));
+            const auto shade = [](Tone t) { return t == kGreen ? g_pal.good : t == kAmber ? g_pal.warn : g_pal.muted; };
+            SetTextColor(dc, id == kInDot ? shade(g_inColour) : id == kOutDot ? shade(g_outColour) : id == kLabel + 3 ? g_pal.muted : g_pal.text);
+            SetBkColor(dc, g_pal.card);
+            return reinterpret_cast<LRESULT>(g_cardBrush);
         }
+        case WM_CTLCOLORLISTBOX:
+            return reinterpret_cast<LRESULT>(g_fieldBrush);
+        case WM_DRAWITEM:
+            drawListItem(*reinterpret_cast<const DRAWITEMSTRUCT*>(lp));
+            return TRUE;
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT:
+            paintWindow(w);
+            return 0;
+        case WM_SETTINGCHANGE:
+        case WM_SYSCOLORCHANGE:
+        case WM_THEMECHANGED:
+            applyTheme();  // light, dark or high contrast was switched
+            return 0;
         case WM_DPICHANGED: {
             g_dpi = HIWORD(wp);
             const RECT& r = *reinterpret_cast<RECT*>(lp);
@@ -451,6 +708,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         return 0;
     }
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
+    ULONG_PTR drawing = 0;
+    const Gdiplus::GdiplusStartupInput startup;
+    if (Gdiplus::GdiplusStartup(&drawing, &startup, nullptr) != Gdiplus::Ok) return 1;
     const INITCOMMONCONTROLSEX bars{sizeof bars, ICC_BAR_CLASSES};
     InitCommonControlsEx(&bars);
     g_cfg = loadConfig();
@@ -460,7 +720,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     c.hInstance = inst;
     c.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     c.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
-    c.hbrBackground = static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
     c.lpfnWndProc = meterProc;
     c.lpszClassName = kMeterClass;
     RegisterClassExW(&c);
@@ -470,14 +729,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
 
     g_dpi = int(GetDpiForSystem());
     constexpr DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-    RECT r{0, 0, px(460), px(460)};
+    RECT r{0, 0, px(kWidth), px(kHeight)};
     AdjustWindowRectExForDpi(&r, style, FALSE, 0, UINT(g_dpi));
     const HWND w = CreateWindowExW(0, kClass, L"SampleTap", style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, nullptr);
     if (!w) return 1;
     // The window may have opened on a monitor with a different scale.
     if (const int dpi = int(GetDpiForWindow(w)); dpi != g_dpi) {
         g_dpi = dpi;
-        r = {0, 0, px(460), px(460)};
+        r = {0, 0, px(kWidth), px(kHeight)};
         AdjustWindowRectExForDpi(&r, style, FALSE, 0, UINT(dpi));
         SetWindowPos(w, nullptr, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER);
         layout();
@@ -491,6 +750,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     }
     g_inMeters.clear();
     g_enum.Reset();
+    Gdiplus::GdiplusShutdown(drawing);
     CoUninitialize();
     return 0;
 }
